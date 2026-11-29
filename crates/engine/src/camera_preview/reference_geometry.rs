@@ -1,24 +1,10 @@
-use super::proxy::{Cr3Framing, reference_at, resample_correspondence};
+use super::proxy::{Cr3Framing, reference_at};
 use super::{Filter, Rgb32f, fit, luminance_2020};
 
 /// Compare the actual lens correction with the unwarped reference on the same
 /// structural features. A mismatched source edge contributes zero agreement:
 /// requiring the raw to already have an edge there would remove the evidence for a warp.
-pub(super) fn measured_geometry(
-    sensor: &Rgb32f,
-    mask: &Rgb32f,
-    reference: &Rgb32f,
-    correction: &lightcraft_develop::EmbeddedLens,
-    orientation: lightcraft_geom::Orientation,
-) -> Option<(Rgb32f, Rgb32f)> {
-    use lightcraft_geom::Point;
-    let (w, h) = (sensor.width as f64, sensor.height as f64);
-    let (ow, oh) = if orientation.swaps_axes() { (h, w) } else { (w, h) };
-    let mut warp = lightcraft_pipeline::optics::Warp::identity(w, h);
-    warp.lens = Some(lightcraft_pipeline::optics::reorient_lens(correction, orientation.inverse(), ow, oh));
-    warp.lens_dist = 1.;
-    let source = |x, y| warp.corrected_to_source(Point::new(x, y), 1);
-    let corrected = resample_correspondence(sensor, source);
+pub(super) fn measured_framing(sensor: &Rgb32f, corrected: &Rgb32f, reference: &Rgb32f) -> Option<Cr3Framing> {
     let reference = fit(reference, 128, 128, Filter::Box);
     fn features(image: &Rgb32f, reference: &Rgb32f) -> Rgb32f {
         let mut img = reference_at(image, reference);
@@ -44,7 +30,7 @@ pub(super) fn measured_geometry(
     }
     let target = features(&reference, &reference);
     let ordinary = features(sensor, &reference);
-    let proposed = features(&corrected, &reference);
+    let proposed = features(corrected, &reference);
     let (sw, sh) = (reference.width, reference.height);
     let pts: Vec<_> = (3..sh - 3)
         .step_by(2)
@@ -106,9 +92,5 @@ pub(super) fn measured_geometry(
     if verified < 0.40 || verified <= baseline + 0.015 {
         return None;
     }
-    let map = |x: f64, y: f64| {
-        let (sx, sy) = best.1.source(x as f32, y as f32, sensor.width, sensor.height);
-        source(sx as f64, sy as f64)
-    };
-    Some((resample_correspondence(sensor, map), resample_correspondence(mask, map)))
+    Some(best.1)
 }

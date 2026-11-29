@@ -1,5 +1,5 @@
 //! A grid cell whose thumbnail is still on its way says so, quietly, and differs from one whose file
-//! can't be read (which says "!"): until the failure is known the two were the same plain skeleton.
+//! can't be read (which shows a warning): until the failure is known the two were the same plain skeleton.
 //! The cue is still (nothing to stop for a Reduce motion setting) and drawn from the theme's own colors.
 
 use std::cell::Cell;
@@ -58,12 +58,12 @@ fn a_cell_still_loading_differs_from_one_that_failed() {
         first_grid_frame(&mut h);
         let loading = ids(&h, "badge:loading:");
         assert!(loading.len() >= 6, "{view:?}: the cells on screen are loading: {loading:?}");
-        assert!(!h.painted_text().iter().any(|t| t == "!"), "{view:?}: none of them has failed yet");
+        assert!(ids(&h, "badge:failed:").is_empty(), "{view:?}: none of them has failed yet");
 
         open.set(true);
         assert!(h.settle(SETTLE));
         assert!(ids(&h, "badge:loading:").is_empty(), "{view:?}: the cue goes once the failure is known: {:?}", ids(&h, "badge:loading:"));
-        assert!(h.painted_text().iter().any(|t| t == "!"), "{view:?}: an unreadable cell says so");
+        assert!(!ids(&h, "badge:failed:").is_empty(), "{view:?}: an unreadable cell shows its warning");
     }
 }
 
@@ -96,7 +96,7 @@ fn the_filmstrip_tells_loading_from_unreadable_too() {
 }
 
 /// A failure left by an earlier request is not this tile's verdict: the filmstrip asks for its
-/// thumbnail before it reads the failure, so its first frame says loading, not "!".
+/// thumbnail before it reads the failure, so its first frame shows loading before any warning.
 #[test]
 fn a_filmstrip_tile_asks_for_its_thumbnail_before_it_reads_an_old_failure() {
     let (mut h, _open) = app_with_held_thumbnails(ViewMode::Detail);
@@ -113,7 +113,7 @@ fn a_filmstrip_tile_asks_for_its_thumbnail_before_it_reads_an_old_failure() {
         }
     }
     assert!(drawn, "the strip is drawn");
-    assert!(!h.painted_text().iter().any(|t| t == "!"), "no tile says it can't be opened on an old failure");
+    assert!(ids(&h, "film:failed:").is_empty(), "no tile says it can't be opened on an old failure");
 }
 
 /// The smallest square cells still hold the cue: its size is judged against the cell, and the cue

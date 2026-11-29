@@ -1,10 +1,10 @@
 //! Presentation-only localization. Command ids, user names and catalog data remain unchanged.
 //!
 //! A language is one entry in [`language_table!`] below: its BCP-47 code, the endonym shown in the
-//! Language menus, the ISO 15924 script its text needs (which picks the CJK font fallback), and its
+//! Settings language row, the ISO 15924 script its text needs (which picks the CJK font fallback), and its
 //! message catalog (`locales/<code>.json`, embedded at build time). Adding a language is that entry
 //! plus its catalogs and the corresponding language command in `menus.rs`. Settings read the
-//! locale table, while menus and the control channel share the command mapping.
+//! locale table, while the control channel uses the command mapping.
 
 use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
 
@@ -34,7 +34,7 @@ macro_rules! language_table {
                 match self { Self::$source => $source_code, $(Self::$variant => $code,)* }
             }
 
-            /// The language's own name, as shown in the Language menus.
+            /// The language's own name, as shown in the Settings language row.
             pub const fn name(self) -> &'static str {
                 match self { Self::$source => "English", $(Self::$variant => $name,)* }
             }
@@ -140,7 +140,7 @@ language_table! {
 }
 
 impl Locale {
-    /// Every language in the order the Settings row and Edit ▸ Language list them: English first
+    /// Every language in the order the Settings row lists them: English first
     /// (the source language), then the rest by their own name with accents folded, so Čeština
     /// sits under C. Names in other scripts follow the Latin ones in code point order: Cyrillic,
     /// Georgian, then the CJK languages.
@@ -318,10 +318,15 @@ pub fn dropped_photos_unreadable(n: usize) -> String {
 /// (issue #260), in the UI language: the error and, when there is one, the log file to look in.
 pub fn startup_failed_message(error: &str, log_file: Option<&str>) -> (String, String) {
     let text = match log_file {
-        Some(path) => tr_format!("LightCraft could not open its window: {e}\n\nThe log file has the details: {path}", e = error, path = path),
-        None => tr_format!("LightCraft could not open its window: {e}", e = error),
+        Some(path) => tr_format!(
+            "{app} could not open its window: {e}\n\nThe log file has the details: {path}",
+            app = crate::channel::name(),
+            e = error,
+            path = path
+        ),
+        None => tr_format!("{app} could not open its window: {e}", app = crate::channel::name(), e = error),
     };
-    (tr("LightCraft could not start").to_string(), text)
+    (tr("LightCraft could not start").replace("LightCraft", crate::channel::name()), text)
 }
 
 /// The title and text of the message box shown when LightCraft stopped while its window was up
@@ -329,10 +334,15 @@ pub fn startup_failed_message(error: &str, log_file: Option<&str>) -> (String, S
 /// language: what happened and, when there is one, the log file to look in.
 pub fn stopped_message(error: &str, log_file: Option<&str>) -> (String, String) {
     let text = match log_file {
-        Some(path) => tr_format!("LightCraft stopped unexpectedly: {e}\n\nThe log file has the details: {path}", e = error, path = path),
-        None => tr_format!("LightCraft stopped unexpectedly: {e}", e = error),
+        Some(path) => tr_format!(
+            "{app} stopped unexpectedly: {e}\n\nThe log file has the details: {path}",
+            app = crate::channel::name(),
+            e = error,
+            path = path
+        ),
+        None => tr_format!("{app} stopped unexpectedly: {e}", app = crate::channel::name(), e = error),
     };
-    (tr("LightCraft stopped").to_string(), text)
+    (tr("LightCraft stopped").replace("LightCraft", crate::channel::name()), text)
 }
 
 /// Whether sentence case may upper-case `c`. Georgian has no case: upper-casing Mkhedruli would
@@ -395,6 +405,20 @@ pub fn source_title(session: &lightcraft_engine::Session) -> String {
         (lightcraft_engine::LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
         (source, _) => source_label(source, &session.catalog),
     }
+}
+
+/// For a smart album on a loop (it includes itself through the albums it tests, so it holds no
+/// photos): what the album's empty view says, as its title and what to do about it, naming the
+/// album the loop goes through. `None` for an album that is not on a loop.
+pub fn album_loop_note(catalog: &lightcraft_catalog::Catalog, id: lightcraft_catalog::AlbumId) -> Option<(String, String)> {
+    let through = catalog.album_loops_through(id)?;
+    let body = if through == id {
+        tr("It tests itself: change its rules (Edit Smart Album…)").to_string()
+    } else {
+        let name = catalog.album(through).map(|a| a.name.clone()).unwrap_or_default();
+        tr_format!("It leads back to itself through “{}”: change the rules of one album on the loop (Edit Smart Album…)", name)
+    };
+    Some((tr("This album is in a loop, so it shows nothing").to_string(), body))
 }
 
 /// A date group heading (`2026-09-20`, `2026-09`, `2026`) in the UI language: the grid's full
@@ -590,9 +614,9 @@ mod picker_order_tests {
     }
 
     #[test]
-    fn language_menu_lists_the_picker_order() {
+    fn language_commands_list_the_picker_order() {
         let menu: Vec<&str> = crate::menus::LANGUAGE_COMMANDS.iter().map(|c| c.1).collect();
         let picker: Vec<&str> = Locale::for_picker().into_iter().map(Locale::name).collect();
-        assert_eq!(menu, picker, "Edit ▸ Language and the Settings row list the languages the same way");
+        assert_eq!(menu, picker, "the language commands and the Settings row list the languages the same way");
     }
 }

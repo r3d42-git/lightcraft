@@ -1,6 +1,6 @@
 {
-  "release": "v0.19.0",
-  "commit": "16636c45a63bff3065a6fd31aecc22a6fc15ca53",
+  "release": "v0.22.0",
+  "commit": "84fad67b66816941bd8b35adf86f60ec5155413c",
   "remote": "upstream",
   "repository": "https://github.com/storytold/lightcraft.git"
 }

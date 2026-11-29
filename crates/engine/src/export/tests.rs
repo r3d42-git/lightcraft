@@ -209,7 +209,7 @@ fn sharpen_increases_edge_contrast() {
     assert!(img.data[3][0] < 80 && img.data[4][0] > 170);
 }
 
-/// Output sharpening's pixels for every target and amount, pinned (its box blurs run row-parallel, which must not
+/// Output sharpening's pixels for every target and amount, pinned (its separable passes run row-parallel, which must not
 /// change a bit), on 8- and 16-bit images; with no target the image is left as it is.
 #[test]
 fn sharpened_pixels_are_pinned() {
@@ -233,18 +233,16 @@ fn sharpened_pixels_are_pinned() {
     output_sharpen(&mut img, SharpenFor::None, SharpenAmount::High);
     assert_eq!(img, test_image());
 }
-// R3D #2988: pin the accepted Gaussian/luma sharpening, independently reproduced
-// from the 0.14.0 fork. Upstream hashes describe its older box-blur algorithm.
 const SHARPENED: [u64; 9] = [
-    0x1a0482d5edaa37c8,
-    0xcb7818b7938ebeda,
-    0x0490bb9e2b643d00,
-    0x16620293b8a22538,
-    0xa3f779571af31b39,
-    0x30b0919c7c6a705b,
-    0x27ef4e5b42e6d1ed,
-    0x1dc33b96b2f9c1b6,
-    0xdab71280a47affeb,
+    0x1a04_82d5_edaa_37c8,
+    0xcb78_18b7_938e_beda,
+    0x0490_bb9e_2b64_3d00,
+    0x1662_0293_b8a2_2538,
+    0xa3f7_7957_1af3_1b39,
+    0x30b0_919c_7c6a_705b,
+    0x27ef_4e5b_42e6_d1ed,
+    0x1dc3_3b96_b2f9_c1b6,
+    0xdab7_1280_a47a_ffeb,
 ];
 
 /// Output sharpening (#2970): each step crisper than the one before, Screen / Standard roughly a
@@ -289,7 +287,7 @@ fn sharpen_deep_survives_non_finite_samples() {
     for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
         let mut img = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples.clone()) };
         output_sharpen_deep(&mut img, target, SharpenAmount::High);
-        let DeepSamples::F32(out) = &img.samples else { panic!("sharpening must keep the floating-point sample format") };
+        let DeepSamples::F32(out) = &img.samples else { panic!("expected F32 samples") };
         assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0), "{target:?}: {out:?}");
     }
     let mut all_nan = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(vec![nan; 27]) };
@@ -1575,4 +1573,159 @@ fn export_weights_follow_the_source_and_output_sizes() {
     assert_eq!(render_weight(1000 * 500, 1000, SourceLevel::Preview, 0), 1000 * 500 * 12);
     assert_eq!(render_weight(0, 0, SourceLevel::Full, 0), 0);
     assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
+}
+
+/// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
+/// patch with sensor noise through a saturating camera matrix (a NIKON D780 profile's), so many channels are
+/// negative, and a few strongly out-of-gamut pixels. `clamped` is the same frame as decoding left it before.
+fn dark_frame_with_negative_channels(clamped: bool) -> lightcraft_raster::Rgb32f {
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    // ±0.004 of noise per channel, a hash of the position
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    lightcraft_raster::Rgb32f::from_fn(192, 128, |x, y| {
+        let rgb = if (x * 3 + y) % 97 == 0 {
+            [-0.05, 0.01, -0.02]
+        } else {
+            let cam: [f32; 3] = std::array::from_fn(|c| 0.002 + noise(x, y, c));
+            std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+        };
+        if clamped { rgb.map(|v: f32| v.max(0.0)) } else { rgb }
+    })
+}
+
+/// Exports `src` pushed +4 EV at half its size, rendered as an export renders it (the options' depth and colour
+/// space, a separate HDR render for a gain map JPEG) and written by the export's own encoders.
+fn export_dark_frame(src: &lightcraft_raster::Rgb32f, o: &ExportOptions) -> Vec<u8> {
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    let mut s = lightcraft_develop::DevelopSettings::default();
+    s.light.exposure = 4.0;
+    s.hdr.enabled = o.hdr;
+    let render = |depth| {
+        let req = lightcraft_pipeline::RenderRequest { depth, space: o.effective_space(), ..lightcraft_pipeline::RenderRequest::fit(96, 96) };
+        lightcraft_pipeline::render(src, &info, &s, &req)
+    };
+    let r = render(o.effective_depth());
+    if o.hdr_output() && o.format == ExportFormat::Jpeg {
+        let hdr = render(OutputDepth::F32Hdr).deep.expect("an HDR render has float samples");
+        encode_gain_map_jpeg(&r.image, &hdr, o, None).unwrap()
+    } else {
+        encode_rendered(&r, o, None).unwrap()
+    }
+}
+
+/// Mean 8-bit sRGB of a decoded export.
+fn mean_srgb8(d: &lightcraft_codecs::Decoded) -> [f64; 3] {
+    let img = d.to_srgb8();
+    let n = img.data.len().max(1) as f64;
+    std::array::from_fn(|c| img.data.iter().map(|p| f64::from(p[c])).sum::<f64>() / n)
+}
+
+/// Negative channels from decoding reach the export encoders: a dark frame pushed +4 EV exports in every rendered
+/// format, depth and HDR mode as a file that decodes to the right size with finite samples (AVIF, which LightCraft
+/// can't decode, and the linear DNG are checked for their structure), and comes out less tinted than the same frame
+/// with its channels clamped at decoding. (At full size the white-balance clamp before noise reduction still zeroes
+/// them, #2598; the half-size export averages them first.)
+#[test]
+fn dark_frame_with_negative_channels_exports_in_every_format() {
+    let src = dark_frame_with_negative_channels(false);
+    assert!(src.data.iter().flatten().filter(|v| **v < 0.0).count() > src.data.len() / 4, "the source has few negatives");
+    let cases = [
+        (ExportFormat::Jpeg, None, false),
+        (ExportFormat::Jpeg, None, true),
+        (ExportFormat::Png, Some(8), false),
+        (ExportFormat::Png, Some(16), false),
+        (ExportFormat::Png, None, true),
+        (ExportFormat::Tiff, Some(8), false),
+        (ExportFormat::Tiff, Some(16), false),
+        (ExportFormat::Tiff, Some(32), false),
+        (ExportFormat::Tiff, Some(32), true),
+        (ExportFormat::Psd, Some(8), false),
+        (ExportFormat::Psd, Some(16), false),
+        (ExportFormat::Webp, None, false),
+        (ExportFormat::Avif, Some(8), false),
+        (ExportFormat::Avif, Some(10), false),
+        (ExportFormat::Avif, None, true),
+        (ExportFormat::Jxl, Some(8), false),
+        (ExportFormat::Jxl, Some(16), false),
+        (ExportFormat::Jxl, None, true),
+        (ExportFormat::RenderedDng, None, false),
+        (ExportFormat::RenderedDng, None, true),
+    ];
+    for (format, bit_depth, hdr) in cases {
+        let what = format!("{format:?}, {bit_depth:?} bits, HDR {hdr}");
+        let bytes = export_dark_frame(&src, &ExportOptions { format, bit_depth, hdr, ..Default::default() });
+        match format {
+            ExportFormat::Avif => assert_eq!(bytes.get(4..8), Some(&b"ftyp"[..]), "{what}"),
+            ExportFormat::RenderedDng => {
+                let dng = lightcraft_raw::decode(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((dng.width, dng.height), (96, 64), "{what}");
+            }
+            _ => {
+                let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((d.width, d.height), (96, 64), "{what}");
+                assert!(d.image.data.iter().flatten().all(|v| v.is_finite()), "{what}: non-finite samples");
+                if format == ExportFormat::Jpeg && hdr {
+                    let gm = lightcraft_codecs::gainmap::read_jpeg(&bytes).unwrap_or_else(|| panic!("{what}: no gain map"));
+                    assert!(gm.meta.alternate_headroom.is_finite(), "{what}: gain map headroom");
+                }
+            }
+        }
+    }
+    let jpeg = ExportOptions::default();
+    let tint = |src| {
+        let m = mean_srgb8(&lightcraft_codecs::decode(&export_dark_frame(src, &jpeg), Default::default()).unwrap());
+        m.iter().copied().fold(f64::MIN, f64::max) - m.iter().copied().fold(f64::MAX, f64::min)
+    };
+    let (kept, clamped) = (tint(&src), tint(&dark_frame_with_negative_channels(true)));
+    assert!(kept < clamped / 2.0, "kept negatives tint the export by {kept:.1} codes, clamped ones by {clamped:.1}");
+}
+
+/// A catalog's file name never adds a folder level through the empty-naming fallback or the original's extension.
+#[test]
+fn file_name_fallback_and_extension_are_one_path_component() {
+    let empty = |format| ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+    for name in ["../../x.jpg", "..\\y.jpg", "a/b/c.jpg"] {
+        let f = empty(ExportFormat::Jpeg).file_name_for(&named(name), 1);
+        assert!(!f.contains(['/', '\\']), "{f}");
+    }
+    let f = empty(ExportFormat::Original).file_name_for(&named("x.a/../b"), 1);
+    assert!(!f.contains(['/', '\\']), "{f}");
+    assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
+}
+
+/// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
+#[test]
+fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let mut ihdr = b"IHDR".to_vec();
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(13u32.to_be_bytes());
+    png.extend(&ihdr);
+    png.extend(crc32(&ihdr).to_be_bytes());
+    // the start of the image data, so the header is read to its end (no pixels follow)
+    png.extend(0u32.to_be_bytes());
+    png.extend(b"IDAT");
+    png.extend(crc32(b"IDAT").to_be_bytes());
+    let dir = std::env::temp_dir().join(format!("lc-graphic-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("huge.png");
+    std::fs::write(&path, &png).unwrap();
+    let e = read_graphic(&path.to_string_lossy()).unwrap_err();
+    assert!(e.contains("too large") || e.contains("10000"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

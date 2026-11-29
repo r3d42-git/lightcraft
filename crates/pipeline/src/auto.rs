@@ -1,14 +1,12 @@
 //! Image-dependent, rendered-clipping-guarded Auto tone and auto white balance (grey-world
 //! statistics on a proxy).
 
-use lightcraft_color::cct::xy_to_temp_tint;
-use lightcraft_color::{REC2020, Xy, bradford, luminance_2020};
+use lightcraft_color::luminance_2020;
 use lightcraft_develop::DevelopSettings;
 use lightcraft_raster::Rgb32f;
 use serde::Serialize;
 
 use crate::SourceInfo;
-use crate::local::effective_wb;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct AutoTone {
@@ -145,41 +143,13 @@ fn tone_proxies(src: &Rgb32f) -> Option<(Rgb32f, Rgb32f)> {
     Some((mean, guard))
 }
 
-/// The scene's log-average luminance under the current white balance, in EV relative to middle grey
-/// (the mean of log2(Y / 0.18) over a 512 px proxy, scene-linear, before any tone curve). Pixels that
-/// aren't finite (a damaged decode) are left out: they get no weight when the proxy is made, and
-/// proxy pixels made only of them are skipped. `None` when no pixel is valid.
+/// The scene's log-average luminance under the current white balance, in EV relative to middle grey.
 pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<f64> {
-    let (mut clean, mut weight) = (src.clone(), Rgb32f::new(src.width, src.height));
-    let mut any = false;
-    for (p, w) in clean.data.iter_mut().zip(weight.data.iter_mut()) {
-        if p.iter().all(|v| v.is_finite()) {
-            *w = [1.0; 3];
-            any = true;
-        } else {
-            *p = [0.0; 3];
-        }
-    }
-    if !any {
-        return None;
-    }
-    let fit = |img: &Rgb32f| lightcraft_raster::resample::fit(img, 512, 512, lightcraft_raster::resample::Filter::Box);
-    let (img, weight) = (fit(&clean), fit(&weight));
-    // the mean of the valid pixels under each proxy pixel
-    let kept: Vec<[f32; 3]> = img.data.iter().zip(&weight.data).filter(|(_, w)| w[0] > 1e-6).map(|(p, w)| p.map(|v| v / w[0])).collect();
-    let mut kept = Rgb32f { width: kept.len(), height: 1, data: kept };
-    let base = DevelopSettings { wb: s.wb, process: s.process, ..DevelopSettings::default() };
-    // (white balance is per pixel: the valid pixels can be balanced in a row of their own)
-    crate::local::scene_linear_pre(&mut kept, info, &base);
-    let (mut sum, mut n) = (0f64, 0usize);
-    for c in &kept.data {
-        let ev = (luminance_2020(*c).max(1e-6) / 0.18).log2();
-        if ev.is_finite() {
-            sum += ev as f64;
-            n += 1;
-        }
-    }
-    (n > 0).then(|| sum / n as f64)
+    craft_develop::auto::scene_log_mean(
+        &crate::bridge::to_craft_rgb32f(src),
+        &crate::bridge::to_craft_wb_source(info),
+        &crate::bridge::to_craft_settings(s),
+    )
 }
 
 /// Image-dependent, conservative Auto tone under the current white balance and other edits.
@@ -339,82 +309,30 @@ fn no_new_clipping(before: &crate::Rendered, after: &crate::Rendered, peak: f32,
 /// lightness — bands brighter than average get brighter, darker ones darker — so areas that
 /// differ only in colour stay apart in grey. Bands with almost no colourful pixels stay at 0.
 pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64; 8] {
-    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
-    let mut img = lightcraft_raster::resample::fit(src, 512, 512, lightcraft_raster::resample::Filter::Box);
-    let base = DevelopSettings { wb: s.wb, light: s.light, process: s.process, ..DevelopSettings::default() };
-    crate::local::scene_linear_pre(&mut img, info, &base);
-    let gain = 2f32.powf(base.light.exposure as f32);
-    let (mut mass, mut sum_l) = ([0f64; 8], [0f64; 8]);
-    let (mut all_l, mut n) = (0f64, 0usize);
-    for p in &img.data {
-        let lch = lab_to_lch(oklab_from_2020(p.map(|v| (v * gain).max(0.0))));
-        all_l += lch[0] as f64;
-        n += 1;
-        let k = (lch[1] / 0.2).min(1.0) as f64; // as in the B&W conversion
-        if k < 0.05 {
-            continue;
-        }
-        let w = crate::colorops::band_weights(lch[2]);
-        for i in 0..8 {
-            mass[i] += w[i] as f64 * k;
-            sum_l[i] += w[i] as f64 * k * lch[0] as f64;
-        }
-    }
-    if n == 0 {
-        return [0.0; 8];
-    }
-    let mean = all_l / n as f64;
-    let total: f64 = mass.iter().sum();
-    std::array::from_fn(|i| {
-        if total <= 0.0 || mass[i] / total < 0.01 {
-            return 0.0;
-        }
-        let sep = sum_l[i] / mass[i] - mean;
-        (sep * 400.0).clamp(-60.0, 60.0).round()
-    })
+    craft_develop::auto::auto_bw_mix(
+        &crate::bridge::to_craft_rgb32f(src),
+        &crate::bridge::to_craft_wb_source(info),
+        &crate::bridge::to_craft_settings(s),
+    )
 }
 
-/// Grey-world white balance weighted towards mid-tone, low-chroma pixels. Returns (temp, tint).
+/// Auto white balance `(temp, tint)` for `src`.
 pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
-    let img = lightcraft_raster::resample::fit(src, 256, 256, lightcraft_raster::resample::Filter::Box);
-    let (mut acc, mut wsum) = ([0.0f64; 3], 0.0f64);
-    for c in &img.data {
-        let y = luminance_2020(*c);
-        if !(0.01..=2.0).contains(&y) {
-            continue;
-        }
-        let mx = c[0].max(c[1]).max(c[2]);
-        let mn = c[0].min(c[1]).min(c[2]);
-        let chroma = (mx - mn) / (mx + 1e-6);
-        let w = (1.0 - chroma).powi(2) as f64 * (1.0 - ((y.log2() + 2.5) / 4.0).abs().min(1.0)) as f64;
-        for i in 0..3 {
-            acc[i] += c[i] as f64 * w;
-        }
-        wsum += w;
-    }
-    if wsum <= 0.0 {
-        return (info.as_shot_temp, info.as_shot_tint);
-    }
-    let avg = acc.map(|v| v / wsum);
-    // the white that makes `avg` neutral, through the same model the white balance renders with
-    // (`local::wb_matrix_for`): the camera's own colour model, else a Bradford adaptation
-    let camera = info.camera_color.as_deref().filter(|_| info.raw && !info.relative_wb);
-    let seen = match camera.and_then(|cc| lightcraft_raw::color::neutral_white(&cc.tags, cc.developed_for, avg)) {
-        Some(white) => white,
-        None => {
-            let shot = lightcraft_color::cct::temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint);
-            Xy::from_xyz(bradford(REC2020.white, shot).apply(REC2020.to_xyz().apply(avg)))
-        }
+    let craft_src = crate::bridge::to_craft_rgb32f(src);
+    let wb_src = crate::bridge::to_craft_wb_source(info);
+    let neutral = |rgb: [f64; 3]| {
+        let cc = info.camera_color.as_deref()?;
+        lightcraft_raw::color::neutral_white(&cc.tags, cc.developed_for, rgb).map(crate::bridge::to_craft_xy)
     };
-    let (t, tint) = xy_to_temp_tint(seen);
-    (t.clamp(2000.0, 50000.0).round(), tint.clamp(-150.0, 150.0).round())
+    let cb: Option<&dyn Fn([f64; 3]) -> Option<craft_color_transform::Xy>> =
+        (info.camera_color.is_some() && info.raw && !info.relative_wb).then_some(&neutral);
+    craft_develop::auto::auto_wb_with(&craft_src, &wb_src, cb)
 }
 
-/// Temperature/tint currently in effect (for UI display).
+/// Current white balance `(temp, tint)` for `info` and `s`.
 pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
-    effective_wb(info, s)
+    craft_develop::auto::current_wb(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

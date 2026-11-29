@@ -35,7 +35,11 @@ go beyond the target.
 Script support is checked against the code: `language_table!` in `crates/ui-egui/src/i18n.rs` lists
 scripts `Latn`, `Cyrl`, `Hans`, `Hant`, `Jpan` only. The UI is egui, which has no bidirectional layout
 and no complex-script shaping, so Arabic (RTL, joining) and Devanagari (conjuncts, reordering) cannot
-render correctly today.
+render correctly today. File and folder names in other scripts get glyphs from the craft-fonts faces after
+Inter (Arabic, Thai, Hebrew, CJK). egui shapes each run of one face with harfrust, so a Hebrew
+word reads right to left, but nothing reorders the runs: the space between words comes from Inter,
+so the words of a right-to-left name, and mixed Hebrew and Latin text, stay in logical order, left
+to right (#1915).
 
 Native-speaker review: no catalog has had a full formal review. Upstream v0.14.0 contains
 German PR #2800's agent-prepared interface review and native-speaker spot checks

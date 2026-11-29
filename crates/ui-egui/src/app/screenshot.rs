@@ -275,7 +275,9 @@ impl LightcraftApp {
         let mut raw = headless::HeadlessView::raw_input(size, ppp, time, vec![egui::Event::ModifiersChanged(modifiers)]);
         raw.focused = focused;
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+        self.drawing_offscreen = true;
         view.run(raw, |ui| self.draw_window(ui));
+        self.drawing_offscreen = false;
         let img = capture.then(|| {
             let mut tex = self.renderer.cpu_textures();
             if let (Some((t, ..)), Some(px)) = (&self.merge.preview, &self.merge.preview_pixels) {

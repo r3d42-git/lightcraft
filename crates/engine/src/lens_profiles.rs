@@ -20,7 +20,7 @@ pub const ENV: &str = "LIGHTCRAFT_LENSFUN_DIR";
 /// The database folder a host set up ([`use_dir`]), read when `LIGHTCRAFT_LENSFUN_DIR` is not set.
 static HOST_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// The loaded database and the folder it was read from (`None` inside: nothing usable there).
-static LOADED: RwLock<Option<(PathBuf, Option<Arc<LensDb>>, u64)>> = RwLock::new(None);
+static LOADED: RwLock<Option<(PathBuf, Option<Arc<LensDb>>)>> = RwLock::new(None);
 /// Bumped whenever the database in use changes ([`reload`]): photos looked up before may now find a profile.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Bumped when the database's files were replaced ([`replaced`]): profiles found before may now be different.
@@ -87,7 +87,7 @@ fn source() -> Option<(PathBuf, bool)> {
 /// folder is missing or it holds no lenses.
 pub fn database() -> Option<Arc<LensDb>> {
     let (dir, downloaded) = source()?;
-    if let Some((d, db, _)) = LOADED.read().unwrap_or_else(PoisonError::into_inner).as_ref()
+    if let Some((d, db)) = LOADED.read().unwrap_or_else(PoisonError::into_inner).as_ref()
         && *d == dir
     {
         return db.clone();
@@ -104,30 +104,9 @@ pub fn database() -> Option<Arc<LensDb>> {
     let mut loaded = LOADED.write().unwrap_or_else(PoisonError::into_inner);
     // a reload while the files were read: they may be the old ones, so they aren't kept (the next call reads again)
     if GENERATION.load(Ordering::Relaxed) == generation {
-        let fingerprint = db.as_deref().map_or(0, snapshot_key);
-        *loaded = Some((dir, db.clone(), fingerprint));
+        *loaded = Some((dir, db.clone()));
     }
     db
-}
-
-/// Stable identity of all parsed database semantics. Computed once per reload, not
-/// once per photo/frame. Legacy R3D decodes use the current database, so their
-/// persistent cache keys must distinguish it across both reloads and restarts.
-pub fn cache_key() -> u64 {
-    let Some(db) = database() else { return 0 };
-    let key = LOADED
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .and_then(|(_, loaded, key)| loaded.as_ref().filter(|loaded| Arc::ptr_eq(loaded, &db)).map(|_| *key));
-    // A concurrent reload can leave this valid Arc unpublished. It still must
-    // not masquerade as 'no database' (zero); compute that rare snapshot directly.
-    key.unwrap_or_else(|| snapshot_key(&db))
-}
-
-fn snapshot_key(db: &LensDb) -> u64 {
-    let h = lightcraft_preview::Hasher128::new().str("lens-db-snapshot-v1").str(&format!("{db:?}")).finish().0;
-    (h as u64) ^ ((h >> 64) as u64) | 1
 }
 
 fn load(dir: &Path, downloaded: bool) -> Option<Arc<LensDb>> {
@@ -184,6 +163,86 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
 /// External profiles live outside the binary. An explicit environment path takes precedence.
 pub fn database_dir() -> Option<PathBuf> {
     dir()
+}
+
+/// Identity of exactly the database this process uses, not files that may have changed since it
+/// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
+/// because equally good matches use the first profile. No directory path or timestamps enter it.
+pub fn cache_key() -> u64 {
+    static KEY: RwLock<Option<(Arc<LensDb>, u64)>> = RwLock::new(None);
+    let Some(db) = database() else { return 0 };
+    let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some((snapshot, value)) = key.as_ref()
+        && Arc::ptr_eq(snapshot, &db)
+    {
+        return *value;
+    }
+    let value = cache_key_for(Some(&db));
+    *key = Some((db, value));
+    value
+}
+
+fn cache_key_for(db: Option<&LensDb>) -> u64 {
+    use lightcraft_lensdb::{Distortion, Tca};
+    let Some(db) = db else { return 0 };
+    let mut h = lightcraft_preview::Hasher128::new();
+    h.str("lens-db-r3d-mounts-v1").u64(db.mounts.len() as u64);
+    for mount in &db.mounts {
+        h.str(&mount.name).u64(mount.compatible_mounts.len() as u64);
+        for compatible in &mount.compatible_mounts {
+            h.str(compatible);
+        }
+    }
+    h.u64(db.cameras.len() as u64);
+    for c in &db.cameras {
+        h.str(&c.maker).str(&c.model).str(&c.mount).u64(c.crop_factor.map(f64::to_bits).unwrap_or(0));
+    }
+    h.u64(db.lenses.len() as u64);
+    for p in &db.lenses {
+        h.str(&p.maker).u64(p.models.len() as u64);
+        for name in &p.models {
+            h.str(name);
+        }
+        h.u64(p.mounts.len() as u64);
+        for mount in &p.mounts {
+            h.str(mount);
+        }
+        h.u64(p.crop_factor.map(f64::to_bits).unwrap_or(0)).u64(p.aspect_ratio.to_bits()).u64(u64::from(p.rectilinear));
+        h.u64(p.distortion.len() as u64);
+        for (focal, model) in &p.distortion {
+            h.u64(focal.to_bits());
+            match *model {
+                Distortion::Poly3 { k1 } => {
+                    h.u64(0).u64(k1.to_bits());
+                }
+                Distortion::Poly5 { k1, k2 } => {
+                    h.u64(1).u64(k1.to_bits()).u64(k2.to_bits());
+                }
+                Distortion::PtLens { a, b, c } => {
+                    h.u64(2).u64(a.to_bits()).u64(b.to_bits()).u64(c.to_bits());
+                }
+            }
+        }
+        h.u64(p.tca.len() as u64);
+        for (focal, model) in &p.tca {
+            h.u64(focal.to_bits());
+            match *model {
+                Tca::Linear { kr, kb } => {
+                    h.u64(0).u64(kr.to_bits()).u64(kb.to_bits());
+                }
+                Tca::Poly3 { vr, vb, cr, cb, br, bb } => {
+                    h.u64(1).u64(vr.to_bits()).u64(vb.to_bits()).u64(cr.to_bits()).u64(cb.to_bits()).u64(br.to_bits()).u64(bb.to_bits());
+                }
+            }
+        }
+        h.u64(p.vignetting.len() as u64);
+        for v in &p.vignetting {
+            h.u64(v.focal.to_bits()).u64(v.aperture.to_bits()).u64(v.distance.to_bits());
+            h.u64(v.model.k1.to_bits()).u64(v.model.k2.to_bits()).u64(v.model.k3.to_bits());
+        }
+    }
+    // Reserve zero for a process with no usable database.
+    (h.finish().0 as u64).max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -386,6 +445,85 @@ mod tests {
         </calibration>
       </lens></lensdatabase>"#;
 
+    #[test]
+    fn public_cache_key_hashes_the_configured_database() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_LENS_CACHE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("lc-lens-key-wiring-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("lens.xml"), DB).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lens_profiles::tests::public_cache_key_hashes_the_configured_database", "--nocapture"])
+                .env(CHILD, "1")
+                .env(ENV, &dir)
+                .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
+                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let loaded = database().expect("fixture database was loaded by the public loader");
+        assert_eq!(*loaded, LensDb::parse(DB).unwrap());
+        assert_ne!(cache_key(), 0, "configured nonempty database cannot use the no-database identity");
+        assert_eq!(cache_key(), cache_key_for(Some(&loaded)), "public lens key hashes the actual loaded snapshot");
+        let first = cache_key();
+        let file = PathBuf::from(std::env::var_os(ENV).unwrap()).join("lens.xml");
+        std::fs::write(&file, DB.replace("-0.03", "-0.05")).unwrap();
+        assert_eq!(cache_key(), first, "files alone do not mutate the loaded snapshot");
+        replaced();
+        let replacement = cache_key();
+        assert_ne!(replacement, first, "a runtime replacement invalidates the fitted look");
+        assert_eq!(cache_key_for(Some(&loaded)), first, "the previous snapshot stays immutable");
+        std::fs::write(&file, DB).unwrap();
+        reload();
+        assert_eq!(cache_key(), first, "identical semantic data restores the same identity");
+        std::fs::remove_file(&file).unwrap();
+        reload();
+        assert_eq!(cache_key(), 0, "removing the database restores the no-database identity");
+    }
+
+    #[test]
+    fn database_identity_tracks_loaded_geometry_not_xml_formatting() {
+        let db = LensDb::parse(DB).unwrap();
+        let key = cache_key_for(Some(&db));
+        assert_ne!(key, cache_key_for(None), "installing a database invalidates no-database fits");
+        assert_eq!(key, cache_key_for(Some(&LensDb::parse(&DB.replace("<camera>", "\n  <camera> ")).unwrap())));
+        let changed = LensDb::parse(&DB.replace("-0.03", "-0.05")).unwrap();
+        assert_ne!(key, cache_key_for(Some(&changed)), "equal-length calibration changes matter");
+        assert_eq!(key, cache_key_for(Some(&db)), "an already-loaded snapshot stays unchanged");
+        let mut changed = db.clone();
+        changed.cameras[0].mount = "other-fixed-mount".into();
+        assert_ne!(key, cache_key_for(Some(&changed)), "camera matching affects the fit too");
+        changed = db.clone();
+        changed.lenses[0].aspect_ratio = 2.0;
+        assert_ne!(key, cache_key_for(Some(&changed)), "calibration frame changes matter");
+        changed = db.clone();
+        changed.lenses[0].vignetting[0].model.k1 = -0.8;
+        assert_ne!(key, cache_key_for(Some(&changed)), "vignetting is a fit dependency");
+    }
+
+    #[test]
+    fn database_identity_uses_the_loaders_sorted_file_order() {
+        let dir = std::env::temp_dir().join(format!("lc-lens-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = DB.replace("-0.03", "-0.05");
+        std::fs::write(dir.join("b.xml"), &changed).unwrap();
+        std::fs::write(dir.join("a.xml"), DB).unwrap();
+        let first = LensDb::load_dir(&dir).unwrap().0;
+        std::fs::remove_file(dir.join("a.xml")).unwrap();
+        std::fs::remove_file(dir.join("b.xml")).unwrap();
+        std::fs::write(dir.join("a.xml"), DB).unwrap();
+        std::fs::write(dir.join("b.xml"), &changed).unwrap();
+        let second = LensDb::load_dir(&dir).unwrap().0;
+        assert_eq!(cache_key_for(Some(&first)), cache_key_for(Some(&second)), "directory enumeration order is irrelevant");
+        let mut reversed = first.clone();
+        reversed.lenses.reverse();
+        assert_ne!(cache_key_for(Some(&first)), cache_key_for(Some(&reversed)), "tie-breaking profile order matters");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn meta() -> lightcraft_meta::Metadata {
         lightcraft_meta::Metadata {
             make: Some("Testcam".into()),
@@ -407,6 +545,41 @@ mod tests {
         let (level, line) = summary(dir, "downloaded", &LensDb::parse("<lensdatabase></lensdatabase>").unwrap());
         assert_eq!(level, log::Level::Warn);
         assert!(line.contains("no lenses") && line.contains("downloaded") && line.contains("lenses 0, cameras"), "{line}");
+    }
+
+    #[test]
+    fn unnamed_fixed_lens_requires_unique_exact_lowercase_mount() {
+        let mut db = LensDb::parse(DB).unwrap();
+        db.cameras[0].mount = "compact-tc1".into();
+        db.lenses[0].mounts = vec!["compact-tc1".into()];
+        let unnamed = lightcraft_meta::Metadata { lens_model: None, lens_spec: None, ..meta() };
+        let at = |db: &LensDb, m: &lightcraft_meta::Metadata| lookup(db, m, 6000.0, 4000.0, Orientation::Normal);
+        let expected = at(&db, &meta()).unwrap();
+        assert_eq!(at(&db, &unnamed), Some(expected));
+        let mut changed = db.clone();
+        changed.lenses.push(changed.lenses[0].clone());
+        assert!(at(&changed, &unnamed).is_none(), "duplicate profiles are ambiguous");
+        assert_eq!(at(&changed, &meta()), Some(expected), "named route keeps existing behaviour");
+        changed = db.clone();
+        changed.lenses[0].mounts = vec!["Compact-tc1".into()];
+        assert!(at(&changed, &unnamed).is_none(), "mount identity is case sensitive");
+        changed.lenses[0].mounts = vec!["compact-other".into()];
+        assert!(at(&changed, &unnamed).is_none(), "another fixed mount is not compatible");
+        changed.lenses[0].mounts.clear();
+        assert!(at(&changed, &unnamed).is_none(), "missing mount is not an identity");
+        for mount in ["Interchangeable", "", "1fixed"] {
+            changed = db.clone();
+            changed.cameras[0].mount = mount.into();
+            changed.lenses[0].mounts = vec![mount.into()];
+            assert!(at(&changed, &unnamed).is_none(), "only lowercase initial fixed mounts qualify: {mount}");
+        }
+        changed = db.clone();
+        changed.cameras.clear();
+        assert!(at(&changed, &unnamed).is_none(), "no camera means no fixed mount");
+        let specified = lightcraft_meta::Metadata { lens_spec: Some([18.0, 55.0, 3.5, 5.6]), ..unnamed };
+        assert!(at(&db, &specified).is_none(), "unmatched specification does not fall back to a fixed mount");
+        let wrongly_named = lightcraft_meta::Metadata { lens_model: Some("Unknown 1000mm".into()), ..meta() };
+        assert!(at(&db, &wrongly_named).is_none(), "unmatched lens name does not fall back");
     }
 
     #[test]

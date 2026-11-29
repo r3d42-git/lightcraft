@@ -53,9 +53,15 @@ fn sharpens(w: usize, h: usize, target: SharpenFor) -> bool {
     target != SharpenFor::None && w >= 3 && h >= 3
 }
 
-pub(super) const SHARPEN_OVERSHOOT: f32 = 0.1;
+/// How far a sharpened pixel may pass the darkest and lightest of its 3×3 neighbours, as a share
+/// of their difference: enough for crisp edges, too little for the light and dark rims (halos)
+/// a plain unsharp mask draws along strong edges.
+const SHARPEN_OVERSHOOT: f32 = 0.1;
 
-/// The sharpened values of `src` (`w × h`), or `None` when nothing is to be done.
+/// The sharpened values of `src` (`w × h`), or `None` when nothing is to be done: an unsharp mask
+/// at the output's own pixel scale (a Gaussian of radius `sigma` output pixels), on luma only (no
+/// colour fringes), with its overshoot past the local range limited ([`SHARPEN_OVERSHOOT`]). Print
+/// media blur more than a screen and get a wider, stronger mask. The values may be on any scale.
 fn unsharp(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
     let (sigma, base) = match target {
         SharpenFor::None => return None,
@@ -94,6 +100,25 @@ fn unsharp(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: Sha
             })
             .collect(),
     )
+}
+
+/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
+/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
+fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0; inp.len()];
+    lightcraft_raster::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (-reach..=reach).fold(init, |acc, d| {
+                let i = if horizontal {
+                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
+                } else {
+                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
+                };
+                f(acc, d, inp[i])
+            });
+        }
+    });
+    out
 }
 
 /// Encode a rendered display-referred image according to `o` (its pixels must already be in
@@ -343,25 +368,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.lens_model = text(&m.lens);
         out.focal_length = m.focal_mm.map(f64::from);
         out.f_number = m.aperture.map(f64::from);
-        out.exposure_time = lightcraft_catalog::parse_shutter_seconds(&m.shutter);
+        out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
     }
     Some(out)
-}
-
-fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
-    let mut out = vec![0.0; inp.len()];
-    lightcraft_raster::par_rows(&mut out, w, |y, row| {
-        for (x, o) in row.iter_mut().enumerate() {
-            *o = (-reach..=reach).fold(init, |acc, d| {
-                let i = if horizontal {
-                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
-                } else {
-                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
-                };
-                f(acc, d, inp[i])
-            });
-        }
-    });
-    out
 }

@@ -33,7 +33,7 @@ pub enum Field {
     /// Settings ▸ Slideshow ▸ Overlays ▸ identity plate image.
     SlidePlateImage,
     /// Print ▸ Templates ▸ Import…: every chosen file is imported.
-    PrintTemplateImport,
+    PrintTemplateImport { folder: String },
     /// Print ▸ Templates ▸ Export… for the template `name`, suggested as `file`.
     PrintTemplateExport { name: String, file: String },
     /// Print ▸ Print Job ▸ Profile ▸ Other…: the ICC profile the job is printed with.
@@ -62,7 +62,7 @@ impl Field {
             Field::LightroomLocation => "field:lightroomLocation",
             Field::DenoiseModel => "field:denoiseModel",
             Field::SlidePlateImage => "field:slidePlateImage",
-            Field::PrintTemplateImport => "field:printTemplateImport",
+            Field::PrintTemplateImport { .. } => "field:printTemplateImport",
             Field::PrintTemplateExport { .. } => "field:printTemplateExport",
             Field::PrintProfile => "field:printProfile",
             Field::MonitorProfile => "field:monitorProfile",
@@ -83,7 +83,7 @@ impl Field {
                 PickRequest::file(tr("Choose…"), tr("Photos"), lightcraft_engine::import::EXTENSIONS)
             }
             Field::DenoiseModel => PickRequest::file(tr("Install from file…"), tr("ONNX model"), &["onnx"]),
-            Field::PrintTemplateImport => PickRequest::files(
+            Field::PrintTemplateImport { .. } => PickRequest::files(
                 Some(tr("Import Print Templates").to_string()),
                 tr("Print Templates"),
                 &[lightcraft_engine::print::template::FILE_EXT],
@@ -108,7 +108,7 @@ impl Field {
         match self {
             Field::ExportWatermarkImage | Field::SlidePlateImage => services.pick_files.as_mut().map(|f| f()),
             Field::DenoiseModel => services.pick_denoise_model.as_mut().map(|f| f()),
-            Field::PrintTemplateImport => services.pick_print_templates.as_mut().map(|f| f()),
+            Field::PrintTemplateImport { .. } => services.pick_print_templates.as_mut().map(|f| f()),
             Field::PrintTemplateExport { file, .. } => services.save_print_template.as_mut().map(|f| f(file).into_iter().collect()),
             Field::PrintProfile | Field::MonitorProfile | Field::ProofProfile => services.pick_display_profile.as_mut().map(|f| f()),
             Field::SlideshowTemplateImport => services.pick_slideshow_templates.as_mut().map(|f| f()),
@@ -131,7 +131,9 @@ impl Field {
             | Field::MonitorProfile
             | Field::SlideshowTemplateImport
             | Field::SlideshowTemplateExport { .. } => matches!(app.ui.dialog, Some(Dialog::Settings { .. })),
-            Field::PrintTemplateImport | Field::PrintTemplateExport { .. } | Field::PrintProfile => matches!(app.ui.dialog, Some(Dialog::Print)),
+            Field::PrintTemplateImport { .. } | Field::PrintTemplateExport { .. } | Field::PrintProfile => {
+                matches!(app.ui.dialog, Some(Dialog::Print))
+            }
             // the soft-proof menu is in the Edit panel, not in a dialog
             Field::ProofProfile => true,
             Field::DenoiseModel => matches!(&app.ui.dialog, Some(Dialog::Settings { tab }) if tab == "denoise"),
@@ -157,7 +159,7 @@ pub fn choose_all(app: &mut LightcraftApp, field: Field) -> Vec<String> {
         super::Started::No => {
             let mut paths = field.sync_dialog(&mut app.services).unwrap_or_default();
             // only the template imports take several files, as the dialogs of the other fields always chose one
-            if !matches!(field, Field::PrintTemplateImport | Field::SlideshowTemplateImport) {
+            if !matches!(field, Field::PrintTemplateImport { .. } | Field::SlideshowTemplateImport) {
                 paths.truncate(1);
             }
             paths
@@ -222,7 +224,7 @@ pub(super) fn apply(app: &mut LightcraftApp, ctx: &egui::Context, field: &Field,
         Field::SlidePlateImage => {
             let _ = app.run("slideshow.overlays", json!({"identityPlate": {"image": path}}));
         }
-        Field::PrintTemplateImport => crate::print_view::template_imported(app, ctx, path),
+        Field::PrintTemplateImport { folder } => crate::print_view::template_imported(app, ctx, path, folder),
         Field::PrintTemplateExport { name, .. } => crate::print_view::template_exported(app, ctx, name, path),
         Field::PrintProfile => crate::print_view::use_profile(app, ctx, path),
         Field::MonitorProfile => app.ui.settings.display_profile = path,

@@ -532,5 +532,5 @@ fn without_a_background_dialog_a_single_file_field_takes_the_first_file_and_a_te
     };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     assert_eq!(crate::pick::choose_all(&mut app, Field::SlidePlateImage), vec!["/logos/first.png".to_string()]);
-    assert_eq!(crate::pick::choose_all(&mut app, Field::PrintTemplateImport).len(), 2);
+    assert_eq!(crate::pick::choose_all(&mut app, Field::PrintTemplateImport { folder: String::new() }).len(), 2);
 }

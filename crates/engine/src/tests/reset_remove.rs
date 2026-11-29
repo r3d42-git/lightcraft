@@ -56,7 +56,7 @@ fn add_photo(s: &mut Session, id: PhotoId, import_look: bool, removed: bool) -> 
     let name = format!("reset-{}.ARW", id.0);
     let mut p = Photo::new(id, Source::File { path: name.clone() }, &name, "ARW", 32, 24, "");
     p.as_shot_wb = Some((6500.0, 0.0));
-    p.embedded_lens = Some(lens());
+    p.embedded_lens = Some(Box::new(lens()));
     let mut expected = p.camera_defaults();
     if import_look {
         expected.light.contrast = 23.0;
