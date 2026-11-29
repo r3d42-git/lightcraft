@@ -145,6 +145,35 @@ fn opening_the_library_forgets_per_the_preference() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn format_upgrade_preserves_expired_local_records_until_next_open() {
+    let root = temp_dir("format-upgrade");
+    let (folder, lib) = (root.join("photos"), root.join("lib"));
+    png(&folder.join("x.png"), 1);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    s.execute("library.browse", &json!({"path": folder.to_string_lossy()})).unwrap();
+    look_elsewhere(&mut s);
+    s.close_library().unwrap();
+    drop(s);
+
+    let snap = lib.join("catalog.snap");
+    let mut data: serde_json::Value = serde_json::from_slice(&std::fs::read(&snap).unwrap()).unwrap();
+    data["version"] = json!(15);
+    std::fs::write(&snap, serde_json::to_vec(&data).unwrap()).unwrap();
+    set(&clock, "2026-10-01T10:00:00");
+    let mut s = open(&lib, &clock);
+    assert_eq!(local_paths(&s), ["x.png"]);
+    assert_eq!(s.forget_local_days, 30);
+    s.close_library().unwrap();
+    drop(s);
+    let s = open(&lib, &clock);
+    assert!(local_paths(&s).is_empty());
+    assert!(folder.join("x.png").is_file());
+    drop(s);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A file with an XMP sidecar comes in with the sidecar's rating and keywords: that is its
 /// browse state, not a user change, so the record is forgotten like any other — and the sidecar
 /// stays byte for byte, so browsing again reads the same values back.

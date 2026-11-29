@@ -760,6 +760,7 @@ impl Session {
         let view_written = self.view_json();
         // (a damaged log is only part of "what the library was" when opening upgraded it, and the store keeps what an upgrade replaces: a library in this format that lost its log's tail was not upgraded, and the browser's store keeps no snapshot for the log to go with)
         let kept = kept_note(&report.kept, report.damaged.as_ref().filter(|_| report.upgraded_from.is_some() && report.kept_files));
+        let upgraded = report.upgraded_from.is_some();
         self.library = Some(Library {
             dir,
             on_disk,
@@ -780,8 +781,9 @@ impl Session {
             folder,
             lock: lock.take(),
         });
-        // forget untouched Local records of folders not browsed for a while (journaled at once)
-        if self.forget_local_days > 0 {
+        // A format upgrade preserves the catalog it migrated. Resume ordinary
+        // age-based cleanup on the next open, using the saved retention period.
+        if !upgraded && self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
             if !plan.evict.is_empty() {
                 self.compact_soon();
