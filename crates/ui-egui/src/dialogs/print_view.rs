@@ -495,7 +495,7 @@ fn folder_rows(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintU
                 if app.services.save_print_template.is_some() && text_button(ui, &format!("printTemplateExport-{i}"), "Export…", false).clicked() {
                     let stem = lightcraft_engine::slide_template::file_stem(name).unwrap_or_else(|| "Print Template".into());
                     let file = format!("{stem}.{}", lightcraft_engine::print::template::FILE_EXT);
-                    crate::pick::choose_and_apply(app, &ctx, crate::pick::Field::PrintTemplateExport { name: name.clone(), file });
+                    crate::pick::choose_and_apply(app, &ctx, crate::pick::Field::PrintTemplateExport { name: name.to_owned(), file });
                 }
                 if text_button(ui, &format!("printTemplateApply-{i}"), "Apply", false).clicked() {
                     run(app, &ctx, "print.template.apply", json!({"name": name}));

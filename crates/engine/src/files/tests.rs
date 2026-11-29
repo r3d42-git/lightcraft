@@ -821,7 +821,7 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     assert!(decoded.color.profile.look_table.is_some());
     // A cache containing the ordinary demosaic (of the mosaic white balanced as shot) must undergo the identical
     // downstream finish.
-    let (_, tr, _) = crate::camera_preview::starting_colour(&mut decoded, &bytes, None, None);
+    let (_, tr, _, _) = crate::camera_preview::starting_colour(&mut decoded, &bytes, None, None);
     let (camera_rgb, _) = decoded.take_develop_balanced_masked(Method::Ahd, tr.wb, super::HIGHLIGHT_CLIP).unwrap();
     let key = "synthetic-color-finish";
     let path = dir.join("same.lcdn");
@@ -853,7 +853,7 @@ fn unbinned_denoised_twin_keeps_a_cell_protected_highlight() {
     data[(cy + 1) * w + (cx + 1)] = 16000;
     let bytes = crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default());
     let mut raw = decode(&bytes).unwrap();
-    let (_, tr, _) = crate::camera_preview::starting_colour(&mut raw, &bytes, None, None);
+    let (_, tr, _, _) = crate::camera_preview::starting_colour(&mut raw, &bytes, None, None);
     let (mut camera_rgb, mask) = raw.take_develop_balanced_masked(Method::Ahd, tr.wb, super::HIGHLIGHT_CLIP).unwrap();
     assert!(mask.is_some(), "the clipped photosite must produce a sensor mask");
     // Production cell protection: the same RGB at all four positions of the cell.

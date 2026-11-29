@@ -92,6 +92,7 @@ fn late_decoded_sources_cannot_restore_plain_or_previous_denoise_products() {
         quick: None,
         display: None,
         frame: None,
+        slide_photo: None,
     };
     let spec = |key: &str| DenoiseSpec { product: std::path::PathBuf::from("unused-test-product.lcdn"), key: key.into(), make: None };
     // Exercise the existing file/pair-loader path, so this test alone also compiles before
