@@ -20,6 +20,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::Session;
 use lightcraft_engine::media::{QuickJob, QuickSource, RenderJob, RenderResult};
 use lightcraft_engine::pipeline::StageCache;
+use lightcraft_pipeline::Overlay;
 use lightcraft_preview::JobPool;
 use lightcraft_raster::Histogram;
 use std::sync::Arc;
@@ -75,8 +76,10 @@ pub enum Slot {
 
 /// Photo inspection preserves individual pixels when enlarged; reduced images stay smooth.
 /// Stand-ins, thumbnails and composed slideshow images keep linear filtering in both directions.
-fn texture_options(slot: Slot) -> egui::TextureOptions {
+fn texture_options(slot: Slot, main_overlay: Overlay) -> egui::TextureOptions {
     match slot {
+        // The stock sharpening mask scales its preview linearly at every zoom level.
+        Slot::Main if main_overlay == Overlay::SharpenMask => egui::TextureOptions::LINEAR,
         Slot::Main | Slot::Before | Slot::Region | Slot::RegionBefore | Slot::Compare(_) | Slot::CompareRegion(_) | Slot::Second | Slot::Hover => {
             egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR }
         }
@@ -1389,7 +1392,8 @@ impl Renderer {
     fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, look: Option<(u64, bool)>, ms: f64) -> bool {
         let (Some(frame), Ok(rendered)) = (r.frame.as_ref(), r.rendered.as_ref()) else { return false };
         self.failed.remove(&slot);
-        let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied(), texture_options(slot)));
+        let options = texture_options(slot, self.main_overlay);
+        let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied(), options));
         let Some(id) = shown else {
             // can't be shown: from now on views come back as pixels
             log::warn!("render {slot:?}: a GPU-resident render can't be shown; rendering pixels");
@@ -1556,11 +1560,12 @@ impl Renderer {
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             let pixels = self.keep_pixels.then(|| color.clone());
             let name = format!("{slot:?}");
+            let options = texture_options(slot, self.main_overlay);
             // pixels again: the slot's GPU-resident texture is let go
             self.free_native(slot);
             match self.textures.get_mut(&slot) {
                 Some(t) => {
-                    t.tex.set(color, texture_options(slot));
+                    t.tex.set(color, options);
                     t.native = None;
                     t.pixels = pixels;
                     t.look = look;
@@ -1573,7 +1578,7 @@ impl Renderer {
                     t.slide_photo = r.slide_photo;
                 }
                 None => {
-                    let tex = ctx.load_texture(name, color, texture_options(slot));
+                    let tex = ctx.load_texture(name, color, options);
                     self.textures.insert(
                         slot,
                         Tex {
@@ -1672,7 +1677,7 @@ impl Renderer {
                     (None, Some(_), Some(frame), Some(screen)) => Arc::new(screen.read(frame)?),
                     _ => return None,
                 };
-                let options = texture_options(*slot);
+                let options = texture_options(*slot, self.main_overlay);
                 Some((
                     t.id(),
                     crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification },
