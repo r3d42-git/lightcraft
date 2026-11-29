@@ -151,20 +151,22 @@ mod tests {
     /// A temporary sharpening view keeps the photo histogram and cannot enter its view cache.
     #[test]
     fn sharpen_mask_keeps_photo_histogram_with_display_profile() {
-        use lightcraft_pipeline::Overlay;
+        use lightcraft_pipeline::{Overlay, RenderRequest};
         let mut session = crate::Session::with_demo();
         let id = session.visible_cloned()[0];
         let display = Arc::new(p3());
-        let plain_job = session.loupe_job(id, 160, 120, true).unwrap().with_display(Some(display.clone()));
-        let plain = plain_job.clone().run().rendered.unwrap();
-        let mask_job = plain_job.with_overlay(Overlay::SharpenMask);
+        let mask_job = session.loupe_job(id, 160, 120, true).unwrap().with_display(Some(display.clone())).with_overlay(Overlay::SharpenMask);
         assert!(mask_job.view_cache.is_none(), "the diagnostic must not replace the ordinary view preview");
-        // The upstream diagnostic path can now run on Metal as well. Compare the same job's
-        // sRGB photo, retaining its backend/source/quality instead of forcing a CPU reference
-        // with slightly different float-to-bin rounding. Both jobs bypass the view cache.
-        let expected = mask_job.clone().with_overlay(Overlay::None).with_display(None).run().rendered.unwrap();
-        let mask = mask_job.run().rendered.unwrap();
-        assert_eq!(mask.histogram, expected.histogram, "all channels must retain the sRGB photo histogram");
+        // A mask keeps the photo's histogram from the display-targeted render, before the overlay
+        // and the display correction. Compare the same render request with the overlay off.
+        let src = mask_job.source.load_source().unwrap();
+        let info = src.info_or(mask_job.info.clone());
+        let request = RenderRequest { overlay: Overlay::None, ..mask_job.request };
+        let plain = crate::media::develop(&src.image, &info, &mask_job.settings, &request, None, true);
+        let result = mask_job.run();
+        assert_eq!(result.display, Some(display.id()));
+        let mask = result.rendered.unwrap();
+        assert_eq!(mask.histogram, plain.histogram);
         assert_ne!(plain.image.data, mask.image.data);
     }
 

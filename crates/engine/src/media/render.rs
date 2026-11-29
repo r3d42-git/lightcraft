@@ -381,7 +381,7 @@ impl RenderJob {
                 let gpu = self.cache.is_none() || lightcraft_gpu::ready();
                 // a clipping preview tests sRGB values, like the histogram: rendered in sRGB, then
                 // converted for the display below
-                let clip_view = self.request.overlay.is_clipping() || self.request.overlay == lightcraft_pipeline::Overlay::SharpenMask;
+                let clip_view = self.request.overlay.is_clipping();
                 let request = if clip_view { RenderRequest { display: None, ..self.request } } else { self.request };
                 if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                     return RenderResult {
@@ -459,7 +459,6 @@ impl RenderJob {
                 }
                 if let Some((cache, key)) = &self.view_cache
                     && self.request.quality == Quality::Full
-                    && self.request.overlay == lightcraft_pipeline::Overlay::None
                     && (display.is_none() || srgb.is_some())
                 {
                     cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));

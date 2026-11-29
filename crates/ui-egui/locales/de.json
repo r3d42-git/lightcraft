@@ -3630,7 +3630,6 @@
   "Alternative diffusion reconstruction · slower": "Alternative Rekonstruktion mit Diffusion · langsamer",
   "Background and structure reconstruction · recommended": "Hintergründe und Strukturen rekonstruieren · empfohlen",
   "Invalid AI Remove backend. Choose lama or rorem.": "Ungültiges KI-Modell. LaMa oder RORem wählen.",
-  "Hold Option/Alt while dragging to preview the sharpening mask. White sharpens; black protects. Release to return to the photo.": "Beim Ziehen Option/Alt gedrückt halten, um die Schärfungsmaske anzuzeigen. Weiß wird geschärft, Schwarz geschützt. Loslassen zeigt wieder das Foto.",
   "Collapse": "Einklappen",
   "Import photos with File → Import Photos… (Cmd+Shift+I), or drop them here": "Importiere Fotos über Datei → Fotos importieren… (⌘⇧I) oder lege sie hier ab",
   "No supported vignetting correction available.": "Keine unterstützte Vignettierungskorrektur verfügbar.",

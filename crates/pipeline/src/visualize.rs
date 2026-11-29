@@ -143,7 +143,6 @@ fn unpack_mask(v: u64) -> Overlay {
 
 impl Overlay {
     /// A plain (kind, value) pair, e.g. for sending a request to a web worker.
-    /// Keep the established R3D kinds stable: the unified clipping warning is kind 6.
     pub fn to_parts(self) -> (u8, f64) {
         match self {
             Overlay::None => (0, 0.0),
@@ -152,12 +151,12 @@ impl Overlay {
             Overlay::Mask { id, view, color, opacity } => (3, pack_mask(id, view, color, opacity) as f64),
             Overlay::AllMasks { view, color, opacity } => (5, pack_mask(0, view, color, opacity) as f64),
             Overlay::HdrRange => (4, 0.0),
-            Overlay::ClipWarnings => (6, 0.0),
-            Overlay::ClipShadows => (8, 0.0),
-            Overlay::ClipHighlights => (9, 0.0),
-            Overlay::Grayscale => (10, 0.0),
-            Overlay::SharpenDetail => (11, 0.0),
-            Overlay::SharpenMask => (7, 0.0),
+            Overlay::ClipShadows => (6, 0.0),
+            Overlay::ClipHighlights => (7, 0.0),
+            Overlay::Grayscale => (8, 0.0),
+            Overlay::SharpenDetail => (9, 0.0),
+            Overlay::SharpenMask => (10, 0.0),
+            Overlay::ClipWarnings => (11, 0.0),
         }
     }
 
@@ -168,8 +167,6 @@ impl Overlay {
             2 => Overlay::Spots(v.clamp(0.0, 100.0) as u8),
             3 if v.is_finite() && v >= 0.0 => unpack_mask(v as u64),
             4 => Overlay::HdrRange,
-            6 => Overlay::ClipWarnings,
-            7 => Overlay::SharpenMask,
             5 if v.is_finite() && v >= 0.0 => {
                 let rgb = (v as u64 >> 20) & 0xff_ffff;
                 Overlay::AllMasks {
@@ -178,10 +175,12 @@ impl Overlay {
                     opacity: ((v as u64 >> 44) & 0x7f).min(100) as u8,
                 }
             }
-            8 => Overlay::ClipShadows,
-            9 => Overlay::ClipHighlights,
-            10 => Overlay::Grayscale,
-            11 => Overlay::SharpenDetail,
+            6 => Overlay::ClipShadows,
+            7 => Overlay::ClipHighlights,
+            8 => Overlay::Grayscale,
+            9 => Overlay::SharpenDetail,
+            10 => Overlay::SharpenMask,
+            11 => Overlay::ClipWarnings,
             _ => Overlay::None,
         }
     }
@@ -537,9 +536,6 @@ mod tests {
         };
         clip_warnings(&mut image);
         assert_eq!(image.data, vec![[254, 1, 128, 255], [255, 0, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255], [1, 254, 128, 123]]);
-        let (kind, value) = Overlay::ClipWarnings.to_parts();
-        assert_eq!(kind, 6, "existing R3D requests retain their clipping diagnostic");
-        assert_eq!(Overlay::from_parts(kind, value), Overlay::ClipWarnings);
         assert_ne!(Overlay::ClipWarnings.key(), Overlay::None.key());
         assert_ne!(Overlay::ClipWarnings.key(), Overlay::HdrRange.key());
     }
@@ -867,7 +863,7 @@ mod tests {
         }
         assert!(Overlay::ClipShadows.is_clipping() && Overlay::ClipHighlights.is_clipping() && !Overlay::Grayscale.is_clipping());
         let all =
-            [Overlay::ClipWarnings, Overlay::ClipShadows, Overlay::ClipHighlights, Overlay::Grayscale, Overlay::SharpenDetail, Overlay::SharpenMask];
+            [Overlay::ClipShadows, Overlay::ClipHighlights, Overlay::Grayscale, Overlay::SharpenDetail, Overlay::SharpenMask, Overlay::ClipWarnings];
         for o in all {
             let (k, v) = o.to_parts();
             assert_eq!(Overlay::from_parts(k, v), o);

@@ -2621,17 +2621,40 @@ fn right_click_add_to_album_offers_a_new_album_when_there_is_none() {
 }
 
 #[test]
-fn an_alt_modifier_and_stale_slider_name_do_not_create_a_preview() {
+fn alt_while_dragging_an_edit_slider_shows_its_preview() {
+    use crate::state::RightPanel;
     use lightcraft_pipeline::Overlay;
     let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "edit"}));
     let id = h.app.session.active().expect("active photo");
     let d = (*h.app.session.develop_of(id).unwrap_or_default()).clone();
+    let view = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &d);
+    assert_eq!(h.app.ui.right, RightPanel::Edit);
+    h.app.ui.dragging_control = Some("light.blacks".into());
+    assert_eq!(view(&h), Overlay::None, "dragging without Alt shows the photo");
     h.app.ui.alt_held = true;
-    for c in ["light.blacks", "light.whites", "detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenMasking"] {
+    assert_eq!(view(&h), Overlay::ClipShadows);
+    for (c, o) in [
+        ("light.whites", Overlay::ClipHighlights),
+        ("light.exposure", Overlay::ClipHighlights),
+        ("detail.sharpenAmount", Overlay::Grayscale),
+        ("detail.sharpenRadius", Overlay::SharpenDetail),
+        ("detail.sharpenMasking", Overlay::SharpenMask),
+        ("light.contrast", Overlay::None),
+    ] {
         h.app.ui.dragging_control = Some(c.into());
-        assert_eq!(crate::panels::detail::slider_mask_preview(&h.app, &h.view.ctx), None, "{c}: requires a live owner");
-        assert_eq!(crate::panels::detail::view_overlay(&h.app, &d), Overlay::None);
+        assert_eq!(view(&h), o, "{c}");
     }
+    // Alt alone (no drag) or released mid-drag: back to the photo
+    h.app.ui.dragging_control = None;
+    assert_eq!(view(&h), Overlay::None);
+    h.app.ui.dragging_control = Some("light.whites".into());
+    h.app.ui.alt_held = false;
+    assert_eq!(view(&h), Overlay::None);
+    // the Masking panel's local Blacks slider is not a global clipping preview
+    h.app.ui.alt_held = true;
+    h.app.ui.right = RightPanel::Masking;
+    h.app.ui.dragging_control = Some("light.blacks".into());
+    assert_eq!(view(&h), Overlay::None);
 }
 
 /// An album's context menu ▸ Import ▸ Import from Folder… (and Import Photos…, Import from Device)

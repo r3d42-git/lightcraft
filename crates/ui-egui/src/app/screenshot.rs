@@ -267,16 +267,8 @@ impl LightcraftApp {
         // same scroll offsets, open sections, style… as the window
         let memory = main.memory(|m| m.clone());
         view.ctx.memory_mut(|m| *m = memory);
-        // Memory owns the active drag. Mirror its held input too: an empty pointer would
-        // synthesize a release in the shadow view, ending the real slider interaction.
-        // Carry state without replaying events, so the capture cannot apply a drag twice.
-        let (pointer, modifiers, focused) = main.input(|i| (i.pointer.clone(), i.modifiers, i.raw.focused));
-        view.ctx.input_mut(|i| i.pointer = pointer);
-        let mut raw = headless::HeadlessView::raw_input(size, ppp, time, vec![egui::Event::ModifiersChanged(modifiers)]);
-        raw.focused = focused;
-        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
         self.drawing_offscreen = true;
-        view.run(raw, |ui| self.draw_window(ui));
+        view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
         let img = capture.then(|| {
             let mut tex = self.renderer.cpu_textures();

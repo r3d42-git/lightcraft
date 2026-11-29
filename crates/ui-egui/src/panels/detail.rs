@@ -209,7 +209,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     app.image_rect = Some(img_rect);
     // request renders: the loupe at display resolution (drafts during drags)
     let interacting = app.session.interaction.is_some();
-    let overlay = slider_mask_preview(app, ui.ctx()).unwrap_or_else(|| view_overlay(app, &d));
+    let overlay = view_overlay(app, &d);
     app.renderer.set_main_overlay(overlay);
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
     // `ready` first: `available` would wait for a device still being created)
@@ -1233,30 +1233,6 @@ fn targeted_drag(app: &mut LightcraftApp, resp: &egui::Response, map: &CanvasMap
     }
 }
 
-/// A transient slider gesture, gated by live input and the interaction's photo. No persisted state.
-pub(crate) fn slider_mask_preview(app: &LightcraftApp, ctx: &egui::Context) -> Option<lightcraft_pipeline::Overlay> {
-    if slider_preview_gesture_live(app, ctx) && ctx.input(|i| i.modifiers.alt) {
-        app.ui.dragging_control.as_deref().and_then(lightcraft_pipeline::Overlay::for_control)
-    } else {
-        None
-    }
-}
-
-/// Losing the gesture owner must prevent a held modifier from reviving an old preview.
-pub(crate) fn slider_preview_gesture_live(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    !app.ui.fullscreen
-        && app.ui.view == crate::state::ViewMode::Detail
-        && app.ui.dialog.is_none()
-        && !crate::panels::notices::blocks_input(app)
-        && app.ui.right == RightPanel::Edit
-        && app.ui.dragging_control.as_deref().is_some_and(|id| {
-            lightcraft_pipeline::Overlay::for_control(id).is_some()
-                && id.split_once('.').is_some_and(|(section, _)| app.ui.open_sections.iter().any(|s| s == section))
-        })
-        && app.session.interaction.as_ref().is_some_and(|i| Some(i.photo) == app.session.active())
-        && ctx.input(|i| i.focused && i.pointer.primary_down() && i.pointer.latest_pos().is_some() && !i.key_down(egui::Key::Escape))
-}
-
 /// Whether a slider is adjusting the photo right now. Then the mask overlay, its lines, handles
 /// and pins hide so the effect itself can be judged, even an overlay switched on with O; they come
 /// back as they were when the slider is let go. Sliders that shape the mask itself (Refine,
@@ -1338,6 +1314,13 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     use lightcraft_pipeline::{MaskView, Overlay};
     if app.ui.fullscreen {
         return Overlay::None;
+    }
+    // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask
+    if app.ui.right == RightPanel::Edit
+        && app.ui.alt_held
+        && let Some(o) = app.ui.dragging_control.as_deref().and_then(Overlay::for_control)
+    {
+        return o;
     }
     // a slider at work: the effect shows, not the overlay (it returns afterwards)
     let shown = !adjusting(app);

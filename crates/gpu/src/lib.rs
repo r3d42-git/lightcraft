@@ -776,6 +776,5 @@ mod tests {
         assert!(!super::handles(OutputDepth::F32Linear, false, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
-        assert!(super::handles(OutputDepth::U8, false, Overlay::SharpenMask));
     }
 }

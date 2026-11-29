@@ -705,12 +705,6 @@ impl LightcraftApp {
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
-        // Focus is refreshed even for hidden logic passes; retire the transient gesture there.
-        if self.ui.dragging_control.as_deref().is_some_and(|c| lightcraft_pipeline::Overlay::for_control(c).is_some())
-            && ctx.input(|i| !i.raw.focused)
-        {
-            self.ui.dragging_control = None;
-        }
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
@@ -792,11 +786,6 @@ impl LightcraftApp {
         self.sync_theme(&ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
-        if self.ui.dragging_control.as_deref().is_some_and(|c| lightcraft_pipeline::Overlay::for_control(c).is_some())
-            && !panels::detail::slider_preview_gesture_live(self, &ctx)
-        {
-            self.ui.dragging_control = None;
-        }
         self.finish_ui_pass(&ctx);
     }
 }
