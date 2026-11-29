@@ -205,6 +205,12 @@ impl LensDb {
         })
     }
 
+    /// Profile indices for a Lensfun camera's own fixed mount. The mount identifier is case
+    /// sensitive; interchangeable mount compatibility never identifies an unnamed lens.
+    pub fn fixed_mount_profiles(&self, camera: &Camera) -> Vec<usize> {
+        self.lenses.iter().enumerate().filter(|(_, lens)| lens.mounts.contains(&camera.mount)).map(|(index, _)| index).collect()
+    }
+
     /// The best profile for an EXIF lens model (and lens make, when the file has one), preferring lenses for the
     /// camera's mount. `None` when no name is a convincing match.
     pub fn find_lens(&self, lens_make: Option<&str>, lens_model: &str, camera: Option<&Camera>) -> Option<&Profile> {

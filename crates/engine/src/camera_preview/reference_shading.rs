@@ -117,8 +117,38 @@ pub(super) fn use_unshaded(profiled: &Rgb32f, plain: &Rgb32f, jpeg: &Rgb32f, mas
     // in three quadrants. A small sky patch must not choose the rendering of a whole frame.
     let med = errors.each_mut().map(|e| percentile(e, 0.5));
     let tail = errors.each_mut().map(|e| percentile(e, 0.9));
-    if med[0] - med[1] < 1.2 || med[1] > 0.72 * med[0] || tail[0] - tail[1] < 2. {
+    if lightcraft_pipeline::profiling() {
+        eprintln!("[profile] camera shading comparison: {} held-out, median {med:?}, p90 {tail:?}", errors[0].len());
+    }
+    let improvement = med[0] - med[1];
+    if improvement < 1.0 || med[1] > 0.72 * med[0] || tail[0] - tail[1] < 2. {
         return false;
+    }
+    // Close to the absolute threshold, require the independent hue-stratified rank
+    // estimator to choose zero shading within its resolution. Keep the spatial,
+    // tail and local-contrast gates; rank evidence alone cannot disable a correction.
+    if improvement < 1.2 {
+        let stride = plain.data.len().div_ceil(super::colour::PROXY.pow(2));
+        let samples = (0..plain.data.len()).step_by(stride).filter_map(|i| {
+            if mask[i] || other_mask[i] {
+                return None;
+            }
+            let (p, q) = (plain.data[i], profiled.data[i]);
+            let gain = luminance_2020(q) / luminance_2020(p);
+            // A different accepted framing can change the RGB correspondence.
+            // Only a scalar gain at the same subject colour informs the ranking.
+            if !gain.is_finite() || gain <= 0.0 || p.iter().zip(q).any(|(a, b)| (a * gain - b).abs() > 0.001 * b.abs().max(0.01)) {
+                return None;
+            }
+            Some((f64::from(gain), p, jpeg.data[i]))
+        });
+        let amount = super::look_fit::ranked_vignetting_amount(samples);
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera shading comparison: independent JPEG share {amount:.2}");
+        }
+        if amount > 1.0 / f64::from(super::look_fit::VIGNETTING_STEPS) {
+            return false;
+        }
     }
     let wins = regions
         .iter_mut()
@@ -128,6 +158,9 @@ pub(super) fn use_unshaded(profiled: &Rgb32f, plain: &Rgb32f, jpeg: &Rgb32f, mas
         })
         .count();
     if wins < 3 {
+        if lightcraft_pipeline::profiling() {
+            eprintln!("[profile] camera shading: {wins} supporting quadrants");
+        }
         return false;
     }
     // Absolute errors can look good while a curve flattens transitions. Compare the
@@ -158,31 +191,47 @@ pub(super) fn use_unshaded(profiled: &Rgb32f, plain: &Rgb32f, jpeg: &Rgb32f, mas
 mod tests {
     use super::*;
 
-    #[test]
-    fn keep_shading_unless_the_camera_tone_predicts_independent_regions_without_it() {
+    fn scene(shading: f32, jpeg_share: f32) -> (Rgb32f, Rgb32f, Rgb32f) {
         let (w, h) = (192, 144);
         let mut plain = Rgb32f::new(w, h);
         let mut profiled = plain.clone();
-        let mut unshaded_jpeg = plain.clone();
-        let mut shaded_jpeg = plain.clone();
+        let mut jpeg = plain.clone();
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
                 let (u, v) = (x as f32 / w as f32 - 0.5, y as f32 / h as f32 - 0.5);
                 let raw = 0.10 * (1.2 * (u * 36.).cos() + 0.75 * (v * 21.).sin()).exp();
-                let raised = raw * 2f32.powf(4. * (u * u + v * v));
-                let display = |s: f32| s / (0.24 + s);
+                let raised = raw * 2f32.powf(shading * (u * u + v * v));
+                let camera = raw + (raised - raw) * jpeg_share;
                 plain.data[i] = [raw; 3];
                 profiled.data[i] = [raised; 3];
-                unshaded_jpeg.data[i] = [display(raw); 3];
-                shaded_jpeg.data[i] = [display(raised); 3];
+                jpeg.data[i] = [camera / (0.24 + camera); 3];
             }
         }
+        (profiled, plain, jpeg)
+    }
+
+    #[test]
+    fn keep_shading_unless_the_camera_tone_predicts_independent_regions_without_it() {
+        let (profiled, plain, jpeg) = scene(4., 0.);
+        let (w, h) = (jpeg.width, jpeg.height);
         let mask = vec![false; w * h];
-        assert!(use_unshaded(&profiled, &plain, &unshaded_jpeg, &mask, &mask));
-        assert!(!use_unshaded(&profiled, &plain, &shaded_jpeg, &mask, &mask));
-        assert!(!use_unshaded(&plain, &plain, &unshaded_jpeg, &mask, &mask));
+        assert!(use_unshaded(&profiled, &plain, &jpeg, &mask, &mask));
+        let (_, _, shaded) = scene(4., 1.);
+        assert!(!use_unshaded(&profiled, &plain, &shaded, &mask, &mask));
+        assert!(!use_unshaded(&plain, &plain, &jpeg, &mask, &mask));
         let partial: Vec<_> = (0..w * h).map(|i| i % w > w / 2 || i / w > h / 2).collect();
-        assert!(!use_unshaded(&profiled, &plain, &unshaded_jpeg, &partial, &partial));
+        assert!(!use_unshaded(&profiled, &plain, &jpeg, &partial, &partial));
+    }
+
+    #[test]
+    fn marginal_brightness_improvement_requires_an_independently_unshaded_jpeg() {
+        // Both scenes improve held-out median brightness by about 1.1 L*. Only
+        // the first preserves the uncorrected sensor's ordering across the frame.
+        for (strength, share, accept) in [(1.35, 0., true), (2.1, 0.15, false)] {
+            let (profiled, plain, jpeg) = scene(strength, share);
+            let mask = vec![false; jpeg.data.len()];
+            assert_eq!(use_unshaded(&profiled, &plain, &jpeg, &mask, &mask), accept);
+        }
     }
 }

@@ -6,6 +6,8 @@ ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply se
 
 The private macOS build can embed a JSON array of pooled camera measurements through `R3D_CAMERA_CALIBRATIONS`. The local build scripts pick up `calibrations/camera-models.json` next to the checkout. The measurements contain sensor matrices and hue/saturation tables. A profile with `reference_calibration` set uses an unclipped sensor proxy, tests the resolved lens warp and framing against the camera JPEG, and fits a monotone luminance response. Held-out image regions compare colour and luminance separately. The candidate must improve the corresponding error before replacing the existing rendition. The normal RAW controls operate on the resulting scene data. Explicit colour profiles keep their selected colour response.
 
+For a lens database's vignetting correction, the local calibration also checks the camera JPEG's brightness in held-out tiles. Removing the correction must improve median and tail errors across the frame while preserving local contrast. When the median improvement is between 1.0 and 1.2 L*, the hue-stratified rank estimator must also place the JPEG within one 5% step of zero correction. An explicit vignetting adjustment keeps the photographer's setting.
+
 ## Colour source diagnostic
 
 The readout under the creative profile in Edit and the profile browser reports the

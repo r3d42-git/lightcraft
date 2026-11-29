@@ -433,7 +433,7 @@ impl ProxyFrame {
 }
 
 /// Steps between none and all of a lens database's vignetting correction that [`camera_vignetting_amount`] tries.
-const VIGNETTING_STEPS: u32 = 20;
+pub(super) const VIGNETTING_STEPS: u32 = 20;
 
 /// Fewest usable proxy pixels [`camera_vignetting_amount`] measures on; with fewer it keeps the whole correction.
 const MIN_VIGNETTING_PIXELS: usize = 256;
@@ -496,10 +496,23 @@ pub(super) fn vignetting_amount_from_gains(sensor: &Rgb32f, reference: &Rgb32f, 
     if sensor.data.len() != reference.data.len() {
         return 1.0;
     }
+    ranked_vignetting_amount(
+        sensor
+            .data
+            .iter()
+            .zip(&reference.data)
+            .zip(gains)
+            .enumerate()
+            .filter_map(|(i, ((s, r), g))| (!clipped.get(i).copied().unwrap_or(false)).then_some((g, *s, *r))),
+    )
+}
+
+/// The camera-JPEG share for paired unclipped observations (full gain, unshaded sensor, reference).
+pub(super) fn ranked_vignetting_amount(samples: impl Iterator<Item = (f64, [f32; 3], [f32; 3])>) -> f64 {
     let usable = |p: &[f32; 3]| p.iter().all(|v| v.is_finite()) && luminance_2020(*p) > 0.0;
     let mut classes: Vec<Vec<(f64, [f64; 3], [f64; 3])>> = vec![Vec::new(); HUE_SECTORS + 1];
-    for (i, ((s, r), g)) in sensor.data.iter().zip(&reference.data).zip(gains).enumerate() {
-        if clipped.get(i).copied().unwrap_or(false) || !usable(s) || !usable(r) || r.iter().any(|v| *v >= JPEG_CLIP) {
+    for (g, s, r) in samples {
+        if !usable(&s) || !usable(&r) || r.iter().any(|v| *v >= JPEG_CLIP) {
             continue;
         }
         let s = s.map(f64::from);

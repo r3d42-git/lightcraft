@@ -317,6 +317,7 @@ pub fn inspect(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orien
         },
         &cameras,
         &profiles,
+        |index| db.fixed_mount_profiles(&db.cameras[index]),
     );
     let mut report = ProfileReport {
         provider: "lensfun_xml",
@@ -559,7 +560,9 @@ mod tests {
         let mut changed = db.clone();
         changed.lenses.push(changed.lenses[0].clone());
         assert!(at(&changed, &unnamed).is_none(), "duplicate profiles are ambiguous");
-        assert_eq!(at(&changed, &meta()), Some(expected), "named route keeps existing behaviour");
+        // The R3D resolver reports unresolved named ties so independently supplied
+        // calibrations never win as a side effect of database file ordering.
+        assert_eq!(inspect(&changed, &meta(), 6000.0, 4000.0, Orientation::Normal).resolution.status, r3d_optics::Status::AmbiguousProfile);
         changed = db.clone();
         changed.lenses[0].mounts = vec!["Compact-tc1".into()];
         assert!(at(&changed, &unnamed).is_none(), "mount identity is case sensitive");

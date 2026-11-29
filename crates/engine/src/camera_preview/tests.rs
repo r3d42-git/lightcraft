@@ -1406,6 +1406,8 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     ifd.set(tags::MODEL, Value::Ascii("Uncalibrated".into()));
     let mut exif = IfdBuilder::new();
     exif.set(tags::FOCAL_LENGTH, Value::Rational(vec![(18, 1)]));
+    // The vignetting calibration used below is measured at f/3.5.
+    exif.set(tags::F_NUMBER, Value::Rational(vec![(7, 2)]));
     exif.set(tags::LENS_MODEL, Value::Ascii("Synthetic 18mm".into()));
     ifd.set_child(tags::EXIF_IFD, exif);
     let file = profile_geometry_file(&target, ifd);

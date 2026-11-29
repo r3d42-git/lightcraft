@@ -61,7 +61,12 @@ pub struct Resolution {
 }
 
 /// Resolve only a unique best candidate. Camera-only resolution requires a provider-declared fixed lens.
-pub fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[ProfileDescriptor]) -> Resolution {
+pub fn resolve(
+    request: Request<'_>,
+    cameras: &[CameraDescriptor],
+    profiles: &[ProfileDescriptor],
+    fixed_mount_profiles: impl FnOnce(usize) -> Vec<usize>,
+) -> Resolution {
     let mut result = Resolution {
         status: Status::NoMatch,
         camera_index: None,
@@ -90,8 +95,18 @@ pub fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[P
     });
     let lens_name = request.lens_model.unwrap_or_default();
     let fixed = camera.is_some_and(|camera| camera.fixed_lens && !camera.mount.is_empty());
-    result.via_fixed_lens = fixed;
-    if !fixed && (tokens(lens_name).is_empty() || tokens(lens_name).iter().any(|word| matches!(word.as_str(), "unknown" | "undefined"))) {
+    // Only an absent lens identity may be supplied by the body's dedicated mount.
+    // A recorded name or specification must match on its own merits.
+    if let Some(index) = result.camera_index.filter(|_| fixed && request.lens_model.is_none()) {
+        result.via_fixed_lens = true;
+        result.candidates = fixed_mount_profiles(index);
+        if result.candidates.len() > 1 {
+            result.status = Status::AmbiguousProfile;
+            return result;
+        }
+        return select_calibration(result, profiles, camera, request.frame_crop_factor);
+    }
+    if tokens(lens_name).is_empty() || tokens(lens_name).iter().any(|word| matches!(word.as_str(), "unknown" | "undefined")) {
         result.status = Status::MissingIdentity;
         return result;
     }
@@ -100,9 +115,12 @@ pub fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[P
         if camera.is_some_and(|camera| {
             !camera.mount.is_empty()
                 && !profile.mounts.iter().any(|mount| {
-                    mount.eq_ignore_ascii_case(&camera.mount)
-                        || (!fixed
-                            && camera.compatible_mounts.iter().any(|compatible| !compatible.is_empty() && mount.eq_ignore_ascii_case(compatible)))
+                    if fixed {
+                        mount == &camera.mount
+                    } else {
+                        mount.eq_ignore_ascii_case(&camera.mount)
+                            || camera.compatible_mounts.iter().any(|compatible| !compatible.is_empty() && mount.eq_ignore_ascii_case(compatible))
+                    }
                 })
         }) {
             continue;
@@ -110,7 +128,7 @@ pub fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[P
         if request.lens_make.is_some_and(|maker| !maker.trim().is_empty() && !maker_agrees(&profile.maker, maker)) {
             continue;
         }
-        let score = if fixed { 1000 } else { profile.names.iter().map(|name| name_score(name, lens_name, &profile.maker)).max().unwrap_or(0) };
+        let score = profile.names.iter().map(|name| name_score(name, lens_name, &profile.maker)).max().unwrap_or(0);
         if score == 0 || score < best {
             continue;
         }
@@ -128,7 +146,16 @@ pub fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[P
         result.status = Status::AmbiguousProfile;
         return result;
     }
-    let frame_crop = effective_frame_crop_factor(camera.and_then(|camera| camera.crop_factor), request.frame_crop_factor);
+    select_calibration(result, profiles, camera, request.frame_crop_factor)
+}
+
+fn select_calibration(
+    mut result: Resolution,
+    profiles: &[ProfileDescriptor],
+    camera: Option<&CameraDescriptor>,
+    recorded_crop: Option<f64>,
+) -> Resolution {
+    let frame_crop = effective_frame_crop_factor(camera.and_then(|camera| camera.crop_factor), recorded_crop);
     result.frame_crop_factor = frame_crop;
     let Some(frame_crop) = frame_crop else {
         result.status = if result.candidates.len() > 1 { Status::AmbiguousProfile } else { Status::NoMatch };
@@ -269,6 +296,12 @@ fn name_score(profile: &str, shot: &str, maker: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resolve(request: Request<'_>, cameras: &[CameraDescriptor], profiles: &[ProfileDescriptor]) -> Resolution {
+        super::resolve(request, cameras, profiles, |index| {
+            profiles.iter().enumerate().filter(|(_, p)| p.mounts.contains(&cameras[index].mount)).map(|(i, _)| i).collect()
+        })
+    }
+
     fn camera(fixed: bool) -> CameraDescriptor {
         CameraDescriptor {
             maker: "Example Corporation".into(),
