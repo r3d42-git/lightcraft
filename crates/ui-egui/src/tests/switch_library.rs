@@ -301,5 +301,5 @@ fn page_title_names_the_active_photo_and_unsaved_changes() {
     let empty = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
     assert!(empty.session.active().is_none());
     assert_eq!(empty.page_title(false), crate::channel::APP_NAME);
-    assert_eq!(empty.page_title(true), "LightCraft •");
+    assert_eq!(empty.page_title(true), format!("{} •", crate::channel::APP_NAME));
 }

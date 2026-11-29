@@ -171,7 +171,9 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
                     points.push(n);
                 }
             }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+            _ if resp.drag_started() || resp.clicked() => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+            // Space may have cancelled this drag. Its release only finishes an existing stroke.
+            _ => {}
         }
     }
     if let Some(Gesture::Spot { points }) = &app.gesture {

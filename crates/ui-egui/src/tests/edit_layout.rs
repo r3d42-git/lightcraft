@@ -87,6 +87,8 @@ fn color_panel(width: f32, mode: WbMode) -> (Vec<(String, Rect)>, Vec<egui::epai
     app.ui.toggle_section("color");
     app.ui.toggle_section("effects");
     app.ui.toggle_flyout("mixer");
+    // The three targeted-adjustment buttons live in the Color layout of the mixer.
+    app.ui.mixer_adjust = "color".into();
     app.run("develop.wb", json!({"mode": serde_json::to_value(mode).unwrap()})).unwrap();
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
