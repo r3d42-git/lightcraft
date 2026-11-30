@@ -1137,7 +1137,7 @@ LR-PROF-CAMERACOLOR remains partial; summary counts and status are unchanged. PR
 
 These targeted upstream fixes preserve existing feature status and counts; separate runtime acceptance is pending.
 
-- LR-VIEW-HISTOGRAM: clipping-button tile and chevron use theme tokens in every theme; the R3D spatial overlay is retained.
+- LR-VIEW-HISTOGRAM: clipping-button tile and chevron use theme tokens in every theme.
   Evidence: `crates/ui-egui/src/panels/edit/histogram.rs` (`the_clipping_chevron_stands_3_to_1_against_its_tile_in_every_theme`).
 - LR-VIEW-PHOTOGRID and LR-VIEW-FILMSTRIP: pending thumbnails show three still dots; unreadable thumbnails show "!".
   A replacement request suppresses the previous failure while pending. Evidence: `crates/ui-egui/src/tests/loading_cell.rs`

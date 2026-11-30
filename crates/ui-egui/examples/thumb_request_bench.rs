@@ -118,6 +118,7 @@ fn micro(points: usize, pending: bool) {
                     key,
                     photo: id,
                     tex: texture.clone(),
+                    options: Default::default(),
                     size: [1, 1],
                     histogram: None,
                     ms: 0.0,

@@ -75,6 +75,7 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
             key: 0,
             photo: id,
             tex,
+            options: Default::default(),
             native: None,
             size: [64, 48],
             histogram: None,

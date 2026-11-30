@@ -326,6 +326,7 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
         key,
         photo: p.id,
         tex: ctx.load_texture(format!("thumb-{key}"), egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default()),
+        options: Default::default(),
         size: [1, 1],
         histogram: None,
         ms: 0.0,
@@ -431,32 +432,6 @@ impl RenderOffload for Manual {
         std::mem::take(&mut self.0.borrow_mut().finished)
     }
 }
-/// A disabled diagnostic cannot return as a superseded whole-frame or region draft.
-#[test]
-fn clipping_toggle_retires_texture_and_rejects_late_drafts() {
-    use lightcraft_pipeline::Overlay;
-    for slot in [Slot::Main, Slot::Region] {
-        let (mut app, work, ctx) = fixture();
-        app.renderer.set_main_overlay(Overlay::ClipWarnings);
-        let old = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap().with_overlay(Overlay::ClipWarnings);
-        app.renderer.request(slot, old, 100);
-        let (_, old) = take_job(&work);
-        app.renderer.set_main_overlay(Overlay::None);
-        assert!(!app.renderer.textures.contains_key(&slot));
-        let new = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
-        app.renderer.request(slot, new, 100);
-        let (_, new) = take_job(&work);
-        finish(&mut app, &work, &ctx, slot, old.run());
-        assert!(!app.renderer.textures.contains_key(&slot), "{slot:?}: old overlay must not be accepted as a draft");
-        finish(&mut app, &work, &ctx, slot, new.run());
-        assert!(app.renderer.textures.contains_key(&slot));
-        let stages = app.renderer.stages.get(&slot).cloned();
-        app.renderer.set_main_overlay(Overlay::ClipWarnings);
-        assert!(!app.renderer.textures.contains_key(&slot), "{slot:?}: old texture must retire immediately");
-        assert_eq!(app.renderer.stages.contains_key(&slot), stages.is_some(), "{slot:?}: base stages remain reusable");
-    }
-}
-
 fn fixture() -> (crate::LightcraftApp, std::rc::Rc<std::cell::RefCell<Work>>, egui::Context) {
     fixture_with(Session::new(), (*photo()).clone())
 }
@@ -1004,7 +979,28 @@ fn loupe_shows_superseded_drafts_newer_than_its_pixels_during_a_drag() {
     finish(&mut app, &work, &ctx, Slot::Main, second.run());
     assert_eq!(app.renderer.textures.get(&Slot::Main).map(|t| t.key), Some(keys[2]));
     assert!(!app.renderer.is_pending(Slot::Main));
-    assert!(app.renderer.offload_looks.is_empty(), "completed offload identities are released");
+    assert!(app.renderer.offload_views.is_empty(), "completed offload identities are released");
+}
+
+#[test]
+fn a_clipping_draft_keeps_its_filter_until_the_plain_render_arrives() {
+    for slot in [Slot::Main, Slot::Region] {
+        let (mut app, work, ctx) = fixture();
+        let plain = app.session.loupe_job(PhotoId(1), 8, 8, true).unwrap().draft();
+        app.renderer.request(slot, plain.clone().with_overlay(Overlay::ClipWarnings), 100);
+        let (_, clipping) = take_job(&work);
+        app.renderer.request(slot, plain, 100);
+        let (_, plain) = take_job(&work);
+        let magnification = |app: &crate::LightcraftApp| {
+            let id = app.renderer.textures[&slot].id();
+            app.renderer.cpu_textures()[&id].magnification
+        };
+
+        finish(&mut app, &work, &ctx, slot, clipping.run());
+        assert_eq!(magnification(&app), egui::TextureFilter::Linear, "{slot:?}");
+        finish(&mut app, &work, &ctx, slot, plain.run());
+        assert_eq!(magnification(&app), egui::TextureFilter::Nearest, "{slot:?}");
+    }
 }
 
 #[test]

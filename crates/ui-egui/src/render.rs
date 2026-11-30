@@ -76,10 +76,11 @@ pub enum Slot {
 
 /// Photo inspection preserves individual pixels when enlarged; reduced images stay smooth.
 /// Stand-ins, thumbnails and composed slideshow images keep linear filtering in both directions.
-fn texture_options(slot: Slot, main_overlay: Overlay) -> egui::TextureOptions {
+fn texture_options(slot: Slot, overlay: Overlay) -> egui::TextureOptions {
     match slot {
-        // The stock sharpening mask scales its preview linearly at every zoom level.
-        Slot::Main if main_overlay == Overlay::SharpenMask => egui::TextureOptions::LINEAR,
+        // Match the released display filtering for these diagnostics.
+        Slot::Main if overlay == Overlay::SharpenMask => egui::TextureOptions::LINEAR,
+        Slot::Main | Slot::Region | Slot::Hover if overlay == Overlay::ClipWarnings => egui::TextureOptions::LINEAR,
         Slot::Main | Slot::Before | Slot::Region | Slot::RegionBefore | Slot::Compare(_) | Slot::CompareRegion(_) | Slot::Second | Slot::Hover => {
             egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR }
         }
@@ -107,6 +108,8 @@ pub struct Tex {
     pub key: u64,
     pub photo: PhotoId,
     pub tex: egui::TextureHandle,
+    /// Filters of these displayed pixels, also used when read back for a screenshot.
+    pub options: egui::TextureOptions,
     pub size: [usize; 2],
     pub histogram: Option<Histogram>,
     pub ms: f64,
@@ -177,6 +180,8 @@ pub trait RenderOffload {
 /// the UI thread on every slider step.
 struct Finished {
     look: Option<(u64, bool)>,
+    /// A superseded draft retains the display filtering of its own diagnostic.
+    overlay: Overlay,
     result: RenderResult,
     color: Option<Arc<egui::ColorImage>>,
 }
@@ -283,7 +288,7 @@ pub struct Renderer {
     pub(crate) import_jobs_built: usize,
     requests: HashMap<Slot, Requested>,
     /// Only jobs actually accepted by an offload: queued replacements retain identity in the job.
-    offload_looks: HashMap<u64, (u64, bool)>,
+    offload_views: HashMap<u64, ((u64, bool), Overlay)>,
     #[cfg(test)]
     failure_messages: Vec<String>,
     /// The render decisions [`Self::decided`] logged.
@@ -310,8 +315,6 @@ pub struct Renderer {
     /// Slot → (key, priority) of the request in flight (queued or running).
     pending: HashMap<Slot, (u64, u32)>,
     pub textures: HashMap<Slot, Tex>,
-    /// Diagnostic identity of the main view; a toggle must retire old painted pixels immediately.
-    main_overlay: lightcraft_pipeline::Overlay,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
     pub last_main_ms: f64,
@@ -461,7 +464,7 @@ impl Renderer {
             #[cfg(test)]
             import_jobs_built: 0,
             requests: HashMap::new(),
-            offload_looks: HashMap::new(),
+            offload_views: HashMap::new(),
             #[cfg(test)]
             failure_messages: Vec::new(),
             #[cfg(test)]
@@ -477,7 +480,6 @@ impl Renderer {
             seq: 0,
             pending: HashMap::new(),
             textures: HashMap::new(),
-            main_overlay: lightcraft_pipeline::Overlay::None,
             live_hdr_histogram: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -725,7 +727,7 @@ impl Renderer {
             lightcraft_engine::display::present(&mut r, d);
         }
         let color = r.rendered.as_ref().ok().map(|x| Arc::new(color_image(&x.image)));
-        Finished { look: None, result: r, color }
+        Finished { look: None, overlay: Overlay::None, result: r, color }
     }
 
     fn request_needed(&self, slot: Slot, key: u64, priority: u32) -> bool {
@@ -807,8 +809,9 @@ impl Renderer {
             priority,
             Box::new(move || {
                 let look = Some((geometry_look(&job.settings), job.request.apply_crop));
+                let overlay = job.request.overlay;
                 let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
-                Finished { look, ..Self::run_for(run, &display) }
+                Finished { look, overlay, ..Self::run_for(run, &display) }
             }),
         );
     }
@@ -1001,7 +1004,12 @@ impl Renderer {
             slot,
             key,
             priority,
-            Box::new(move || Finished { look: None, result: lightcraft_engine::memory::in_background(|| job.run()), color: None }),
+            Box::new(move || Finished {
+                look: None,
+                overlay: Overlay::None,
+                result: lightcraft_engine::memory::in_background(|| job.run()),
+                color: None,
+            }),
         );
     }
 
@@ -1027,7 +1035,7 @@ impl Renderer {
     pub fn forget_all(&mut self) {
         self.abandon_pending(|_| true, "the renderer started over (another library, or the previews were cleared)");
         self.requests.clear();
-        self.offload_looks.clear();
+        self.offload_views.clear();
         self.shown_ids.clear();
         self.epoch = lightcraft_preview::next_tick();
         self.preview_generation = None;
@@ -1092,12 +1100,12 @@ impl Renderer {
         let Some(off) = self.offload.as_mut() else { return };
         while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
-            let identity = (q.job.request_id, (geometry_look(&q.job.settings), q.job.request.apply_crop));
+            let identity = (q.job.request_id, ((geometry_look(&q.job.settings), q.job.request.apply_crop), q.job.request.overlay));
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });
                 break;
             }
-            self.offload_looks.insert(identity.0, identity.1);
+            self.offload_views.insert(identity.0, identity.1);
         }
     }
 
@@ -1332,17 +1340,17 @@ impl Renderer {
         }
     }
 
-    /// The jobs the pool and the offload finished: (slot, result, texture pixels, look, ms).
-    #[allow(clippy::type_complexity)]
-    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, RenderResult, Option<Arc<egui::ColorImage>>, Option<(u64, bool)>, f64)> {
+    /// The jobs the pool and the offload finished: (slot, result, ms).
+    fn take_finished(&mut self, inline_ms: f64) -> Vec<(Slot, Finished, f64)> {
         let mut finished = Vec::new();
         while let Some(done) = self.pool.try_recv() {
-            finished.push((done.slot, done.result.result, done.result.color, done.result.look, if done.ms > 0.0 { done.ms } else { inline_ms }));
+            finished.push((done.slot, done.result, if done.ms > 0.0 { done.ms } else { inline_ms }));
         }
         if let Some(off) = self.offload.as_mut() {
-            finished.extend(off.finished().into_iter().map(|(slot, r, ms)| {
-                let look = self.offload_looks.remove(&r.request_id);
-                (slot, r, None, look, ms)
+            finished.extend(off.finished().into_iter().map(|(slot, result, ms)| {
+                let (look, overlay) =
+                    self.offload_views.remove(&result.request_id).map_or((None, Overlay::None), |(look, overlay)| (Some(look), overlay));
+                (slot, Finished { look, overlay, result, color: None }, ms)
             }));
         }
         finished
@@ -1389,10 +1397,17 @@ impl Renderer {
 
     /// Show a render that stayed on the GPU (`r.frame`) in `slot`; whether it could be. When it
     /// can't, views come back as pixels from then on.
-    fn show_frame(&mut self, ctx: &egui::Context, slot: Slot, r: &RenderResult, look: Option<(u64, bool)>, ms: f64) -> bool {
+    fn show_frame(
+        &mut self,
+        ctx: &egui::Context,
+        slot: Slot,
+        r: &RenderResult,
+        look: Option<(u64, bool)>,
+        ms: f64,
+        options: egui::TextureOptions,
+    ) -> bool {
         let (Some(frame), Ok(rendered)) = (r.frame.as_ref(), r.rendered.as_ref()) else { return false };
         self.failed.remove(&slot);
-        let options = texture_options(slot, self.main_overlay);
         let shown = self.screen.as_mut().and_then(|s| s.show(frame, self.natives.get(&slot).copied(), options));
         let Some(id) = shown else {
             // can't be shown: from now on views come back as pixels
@@ -1410,6 +1425,7 @@ impl Renderer {
             Some(t) => {
                 t.show_native(id);
                 t.look = look;
+                t.options = options;
                 t.key = r.key;
                 t.photo = r.photo;
                 t.size = size;
@@ -1427,6 +1443,7 @@ impl Renderer {
                     key: r.key,
                     photo: r.photo,
                     tex,
+                    options,
                     size,
                     histogram: Some(histogram),
                     ms,
@@ -1449,7 +1466,7 @@ impl Renderer {
         let finished = self.take_finished(inline_ms);
         self.dispatch();
         let mut changed = false;
-        for (mut slot, mut r, mut color, completed_look, ms) in finished {
+        for (mut slot, Finished { result: mut r, mut color, look: completed_look, overlay }, ms) in finished {
             self.completed += 1;
             // made for another display profile than the one in use: obsolete
             if r.display.is_some_and(|id| Some(id) != self.display_id()) {
@@ -1494,9 +1511,10 @@ impl Renderer {
                 self.pending.remove(&slot);
             }
             slot = self.stand_in_slot(slot, &r);
+            let options = texture_options(slot, overlay);
             // a render that stayed on the GPU: drawn from its texture
             if r.frame.is_some() && r.rendered.is_ok() {
-                changed |= self.show_frame(ctx, slot, &r, look, ms);
+                changed |= self.show_frame(ctx, slot, &r, look, ms, options);
                 continue;
             }
             let rendered = match r.rendered {
@@ -1560,12 +1578,12 @@ impl Renderer {
             let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
             let pixels = self.keep_pixels.then(|| color.clone());
             let name = format!("{slot:?}");
-            let options = texture_options(slot, self.main_overlay);
             // pixels again: the slot's GPU-resident texture is let go
             self.free_native(slot);
             match self.textures.get_mut(&slot) {
                 Some(t) => {
                     t.tex.set(color, options);
+                    t.options = options;
                     t.native = None;
                     t.pixels = pixels;
                     t.look = look;
@@ -1586,6 +1604,7 @@ impl Renderer {
                             key: r.key,
                             photo: r.photo,
                             tex,
+                            options,
                             size: [img.width, img.height],
                             histogram: Some(rendered.histogram),
                             ms,
@@ -1677,33 +1696,13 @@ impl Renderer {
                     (None, Some(_), Some(frame), Some(screen)) => Arc::new(screen.read(frame)?),
                     _ => return None,
                 };
-                let options = texture_options(*slot, self.main_overlay);
+                let options = t.options;
                 Some((
                     t.id(),
                     crate::softpaint::CpuTexture { image: pixels, magnification: options.magnification, minification: options.minification },
                 ))
             })
             .collect()
-    }
-
-    /// Retire previous diagnostic renders immediately when the main view changes overlay.
-    /// The whole frame and its After-side region both cancel old requests so late drafts cannot
-    /// repaint a disabled diagnostic; plain stand-ins remain while replacements are rendered.
-    pub fn set_main_overlay(&mut self, overlay: lightcraft_pipeline::Overlay) {
-        if self.main_overlay != overlay {
-            for slot in [Slot::Main, Slot::Region] {
-                // Retire diagnostic pixels and work while retaining reusable base stages.
-                self.drop_queued(slot);
-                self.pending.remove(&slot);
-                self.requests.remove(&slot);
-                self.quick_tried.remove(&slot);
-                self.textures.remove(&slot);
-                self.free_native(slot);
-                // Superseded drag drafts normally remain usable; an older diagnostic does not.
-                self.shown_ids.insert(slot, lightcraft_preview::next_tick());
-            }
-            self.main_overlay = overlay;
-        }
     }
 
     /// Forget everything about `slot`: its texture, its queued job, and that its stand-in was asked
@@ -1894,6 +1893,7 @@ mod stage_budget_tests {
                 key: 1,
                 photo: PhotoId(1),
                 tex,
+                options: Default::default(),
                 native: None,
                 size: [1, 1],
                 histogram: None,
@@ -1925,6 +1925,7 @@ mod stage_budget_tests {
             key: 1,
             photo: PhotoId(1),
             tex,
+            options: Default::default(),
             native,
             size: [64, 48],
             histogram: None,
@@ -1953,6 +1954,7 @@ mod stage_budget_tests {
             key: 1,
             photo: PhotoId(1),
             tex: ctx.load_texture("main", image, Default::default()),
+            options: Default::default(),
             native: None,
             size: [64, 48],
             histogram: None,

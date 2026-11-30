@@ -614,6 +614,7 @@ fn hidden_slideshow_pauses_and_keeps_its_remaining_time() {
                 key: 0,
                 photo: id,
                 tex,
+                options: Default::default(),
                 native: None,
                 size: [2, 2],
                 histogram: None,

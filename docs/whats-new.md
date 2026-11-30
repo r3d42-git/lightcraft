@@ -433,7 +433,7 @@
 
 ### The histogram's clipping buttons read in light themes
 - Shadow and highlight clipping buttons use the theme's raised fill and chevron colors in Charcoal,
-  Midnight, Silver and Paper. The R3D spatial clipping overlay is retained.
+  Midnight, Silver and Paper.
 
 ### Loading thumbnails look different from unreadable ones
 - A grid cell or filmstrip tile whose thumbnail is still loading shows three small still dots on its

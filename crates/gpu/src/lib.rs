@@ -129,7 +129,7 @@ pub fn last_fallback() -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fallback {
     /// The GPU was not tried: it is unavailable, disabled or closing ([`unavailable_reason`]), or
-    /// the request is one only the CPU renders (high bit depth, soft proof, HDR range/clipping overlay).
+    /// the request is one only the CPU renders (high bit depth, soft proof, HDR range overlay).
     NotTried,
     /// The render was tried on the GPU and failed, for this reason (the same text
     /// [`last_fallback`] reports). The CPU renders it instead.
@@ -644,12 +644,7 @@ fn run(
         let effective = s.effective();
         let s: &DevelopSettings = &effective;
         let device_proof = req.proof.is_some_and(|p| lightcraft_pipeline::proof_profile(p.profile).is_some());
-        // Clipping in HDR needs a linear float rendition, like Visualize HDR. SDR
-        // clipping uses the shared postprocess on the Metal/Vulkan/CPU 8-bit result.
-        if !enabled()
-            || !handles(req.depth, device_proof, req.overlay)
-            || (req.overlay == lightcraft_pipeline::Overlay::ClipWarnings && s.hdr.enabled)
-        {
+        if !enabled() || !handles(req.depth, device_proof, req.overlay) {
             return Err(Fallback::NotTried);
         }
         let s = &*lightcraft_pipeline::settings_for(s, req);
@@ -744,16 +739,6 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 mod tests {
     use lightcraft_pipeline::{OutputDepth, Overlay};
 
-    /// HDR clipping must request the CPU float rendition before any device access.
-    #[test]
-    fn hdr_clipping_falls_back_to_the_float_cpu_rendition() {
-        let src = std::sync::Arc::new(lightcraft_raster::Rgb32f::new(2, 2));
-        let mut s = lightcraft_develop::DevelopSettings::default();
-        s.hdr.enabled = true;
-        let req = lightcraft_pipeline::RenderRequest { overlay: Overlay::ClipWarnings, ..lightcraft_pipeline::RenderRequest::fit(2, 2) };
-        assert!(matches!(super::try_render(&src, &Default::default(), &s, &req, None), Err(super::Fallback::NotTried)));
-    }
-
     /// The helper refuses what a driver would: a function defined twice (what an automatic merge of two branches
     /// touching the same kernel can leave).
     #[test]
@@ -770,7 +755,6 @@ mod tests {
     fn the_gpu_handles_8_bit_unproofed_renders_without_the_hdr_range() {
         assert!(super::handles(OutputDepth::U8, false, Overlay::None));
         assert!(super::handles(OutputDepth::U8, false, Overlay::Spots(50)));
-        assert!(super::handles(OutputDepth::U8, false, Overlay::ClipWarnings));
         assert!(super::handles(OutputDepth::F32Hdr, false, Overlay::None));
         assert!(!super::handles(OutputDepth::U16, false, Overlay::None));
         assert!(!super::handles(OutputDepth::F32Linear, false, Overlay::None));
