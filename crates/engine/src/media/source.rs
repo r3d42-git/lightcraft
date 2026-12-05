@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 93: R3D per-photo camera look with subject tone and minority colour validation (#4898, #4972).
 /// 89: R3D combines the 0.22 raw decoder with its calibrated camera-preview fit.
 /// 88: use eligible external lens profiles for camera-preview colour alignment (#2675).
 /// 87: a lens database's vignetting correction reaches the look fit only in the share the camera JPEG shows
@@ -8,7 +9,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 89;
+pub const RENDER_CACHE_VERSION: u64 = 93;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
