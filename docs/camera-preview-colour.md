@@ -75,6 +75,8 @@ When a photo without a pooled camera profile falls back to a partial look, the e
 chroma for each candidate. If both complete looks pass the usual acceptance checks, the filtered
 one must match or reduce the squared error in gamma-encoded RGB on at least 32 less-saturated
 midtones held out of both tone and chroma training. Otherwise the original look is kept.
+R3D also retains full fits from older per-photo matrices whose own channel is too weak relative
+to another channel in the same row. Those full fits keep their original tone curve.
 Colour fitting keeps its original samples. The selection uses the less-saturated midtones even
 when a strongly coloured object is the subject. That object can render darker than in the camera JPEG.
 When two distinct curves are compared, `LIGHTCRAFT_PROFILE=1` reports the number of eligible

@@ -491,7 +491,19 @@ fn fit_pairs_on(
                 let p = matrix.apply(x);
                 correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
             };
-            let Some(curve) = fit_tone_with_shadows(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
+            let Some((mut curve, original)) = fit_tone_choices(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
+            // R3D retains full looks from matrices that the upstream full fit rejects. Keep
+            // their measured tone: filtering on top of a cross-channel-dominated matrix
+            // can improve held-out luminance while worsening the rendered subject colours.
+            if let Some(original) = original
+                && !uses_profile
+                && !plausible_matrix(&matrix)
+            {
+                curve = original;
+                if lightcraft_pipeline::profiling() {
+                    eprintln!("[profile] camera look: keeping original tone on a legacy full fit with a cross-channel-dominated matrix");
+                }
+            }
             let mut look = CameraLook {
                 matrix,
                 tone: curve,

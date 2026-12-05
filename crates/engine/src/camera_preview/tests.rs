@@ -4235,3 +4235,40 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
         }
     }
 }
+
+/// R3D keeps legacy full fits whose matrix maps a camera channel mainly into another.
+/// Such a fit must retain its established tone when the full fit upstream would fall back.
+#[test]
+fn legacy_cross_channel_full_fit_retains_the_original_tone() {
+    // Swap red and blue while preserving Rec.2020 luminance. Every patch has both a
+    // brightness ramp and some colour variation so the per-photo matrix can be measured.
+    let cross = (0.2627 - 0.0593) / 0.6780;
+    let camera = Mat3([[0.0, 0.0, 1.0], [cross, 1.0, -cross], [1.0, 0.0, 0.0]]);
+    let inverse = camera.inverse().unwrap();
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let wall = i % 5 < 3;
+        let y = 0.045 + 0.12 * ((i * 7919) % 6143) as f32 / 6143.0;
+        let warm = (i % 23) as f32 / 180.0;
+        let rgb = if wall { [1.0, 0.045, 0.055] } else { [1.0, 0.68 + warm, 0.46 - warm] };
+        let scene = rgb.map(|c| c * y / luminance_2020(rgb));
+        *src = inverse.apply_f32(scene);
+        let shown = (0.014 + 1.4 * y) * if wall { 1.23 } else { 1.0 };
+        *dst = scene.map(|v| v * shown / y);
+    }
+    let look = fit_pairs(&sensor, &reference).expect("the legacy full fit must remain available");
+    assert!(look.matrix.0[2][0] > look.matrix.0[2][2]);
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.05, None, false).unwrap();
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let scene = |x| {
+        let v = look.matrix.apply(x);
+        table.as_ref().map_or(v, |t| t.apply(v.map(|v| v as f32)).map(f64::from))
+    };
+    let original =
+        fit_tone(pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(scene(*x).map(|v| v.max(0.0))), luma(*y))).collect())
+            .unwrap();
+    let filtered = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, scene).unwrap();
+    assert_ne!(filtered.knots(), original.knots(), "the LED wall must trigger the tone filter");
+    assert_eq!(look.tone.knots(), original.knots());
+}

@@ -110,7 +110,8 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 27: geometry-gated external lens and camera framing for JPEG calibration correspondences.
 /// 28: R3D camera calibration and lens corrections with the released pooled tone and shading fit.
 /// 32: R3D camera calibration with validated subject tones and measured minority colours (#4898, #4972).
-pub const LOOK_VERSION: u32 = 32;
+/// 33: keep the original tone on R3D-only full fits with a cross-channel-dominated matrix.
+pub const LOOK_VERSION: u32 = 33;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
