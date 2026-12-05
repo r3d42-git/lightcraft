@@ -65,6 +65,12 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 
 LightCraft is a clean-room, open-source, pure-Rust photo library and non-destructive raw developer, native on macOS, Windows and Linux, and on the web through WASM. Sibling projects: pdfcraft, photocraft, vectorcraft, filmcraft.
 
+### Check CraftLibs first
+
+For every new feature or bug fix, first check [CraftLibs](https://github.com/storytold/craft-libs). Use `Cargo.toml` and `Cargo.lock` to identify the revision LightCraft builds with. Look for an existing implementation or fix at that revision. If it is missing, check CraftLibs `main` and relevant issues and pull requests.
+
+Reuse a suitable crate. For a change to shared RAW decoding, metadata, colour transforms or widgets, trace the relevant call and decide whether the implementation or fix belongs in CraftLibs. LightCraft owns its catalogue behaviour, process-version choices for saved edits, and editing workflows. Follow the project’s release and revision-update rules when adopting a library change.
+
 ### Layout
 L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
 
