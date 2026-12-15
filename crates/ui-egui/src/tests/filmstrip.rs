@@ -53,6 +53,12 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "a click on the badge expands the stack");
     assert!(h.app.session.visible_cloned().contains(&member));
     assert_eq!(h.app.session.selection.active, Some(loose), "the loupe keeps its photo");
+    // A double-click intentionally toggles only once. Two independent clicks must
+    // stay separate even when the new thumbnail is ready in just a few frames.
+    let until = h.time() + h.view.ctx.options(|o| o.input_options.max_double_click_delay);
+    while h.time() < until {
+        h.step();
+    }
     let r = h.request("ui.clickWidget", json!({"id": badge}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(SETTLE), "the collapsed stack settles");
