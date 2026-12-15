@@ -412,10 +412,26 @@ fn export_watermark(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut Expor
         opts.watermark = wm_on.then(|| lightcraft_engine::export::Watermark { text: "© ".into(), ..Default::default() });
     }
     let wm_shown = opts.watermark.clone();
-    if !craft::ui::runtime::measure::active(ui.ctx())
-        && let Some(wm) = &wm_shown
-    {
-        watermark_preview(app, ui, wm, (!full_size).then_some(resize));
+    if let Some(wm) = &wm_shown {
+        // Count the preview in the scrollable form without starting a render in the measuring pass.
+        let key = egui::Id::unique("export-watermark-height");
+        if craft::ui::runtime::measure::active(ui.ctx()) {
+            if let Some(height) = ui.ctx().data(|data| data.get_temp::<f32>(key)) {
+                ui.add_space(height);
+            }
+        } else {
+            let top = ui.cursor().top();
+            watermark_preview(app, ui, wm, (!full_size).then_some(resize));
+            let height = (ui.cursor().top() - top).max(0.0);
+            let previous = ui.ctx().data_mut(|data| {
+                let previous = data.get_temp::<f32>(key);
+                data.insert_temp(key, height);
+                previous
+            });
+            if previous != Some(height) {
+                ui.ctx().request_repaint();
+            }
+        }
     }
     if let Some(wm) = &mut opts.watermark {
         // text, or a graphic (a logo with transparency)
