@@ -64,7 +64,10 @@ use products::loaded;
 #[cfg(test)]
 pub(crate) use products::{JobSpec, MakeError, Progress, make_product};
 pub use settings::{DEFAULT_CACHE_GB, DIR, EXT};
-pub(crate) use settings::{Settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic, write_settings};
+pub(crate) use settings::{
+    Settings, capture_legacy_pin, ensure_legacy_settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic,
+    write_settings,
+};
 pub(crate) use state::State;
 pub use state::{Pace, PhotoState};
 
@@ -73,62 +76,3 @@ pub use state::{Pace, PhotoState};
 #[cfg(test)]
 #[cfg(feature = "denoise")]
 mod gpu_tests;
-
-/// Read the immutable pre-feature identity; callers that migrate must first persist it with `capture_legacy_pin`.
-pub(crate) fn legacy_pin(dir: Option<&Path>) -> DenoiseModelPin {
-    let st = dir.map(read_settings).unwrap_or_default();
-    legacy_pin_from_settings(dir, &st)
-}
-
-fn legacy_pin_from_settings(dir: Option<&Path>, st: &Settings) -> DenoiseModelPin {
-    if let Some(pin) = &st.legacy_model {
-        return pin.clone();
-    }
-    if let Some(id) = &st.model {
-        if let Some(i) = dir.and_then(|dir| installed_models(dir).into_iter().find(|i| &i.manifest.id == id)) {
-            return i.pin();
-        }
-        return DenoiseModelPin { id: id.clone(), version: "unknown".into(), sha256: None };
-    }
-    let m = lightcraft_denoise::builtin::manifest();
-    DenoiseModelPin { id: m.id, version: m.version, sha256: None }
-}
-
-pub(crate) fn migrate_legacy(catalog: &lightcraft_catalog::Catalog, pin: &DenoiseModelPin) -> Vec<lightcraft_catalog::Op> {
-    use lightcraft_catalog::Op;
-    fn assign(d: &mut Arc<DevelopSettings>, pin: &DenoiseModelPin) -> bool {
-        if d.denoise_model.is_none() && d.enhance.denoise > 0.0 {
-            Arc::make_mut(d).denoise_model = Some(pin.clone());
-            true
-        } else {
-            false
-        }
-    }
-    let mut ops = Vec::new();
-    for p in catalog.photos() {
-        let mut migrated = (**p).clone();
-        let baseline = migrated.local_baseline == Some(migrated.develop.hash64());
-        let mut changed = assign(&mut migrated.develop, pin);
-        if baseline && changed {
-            migrated.local_baseline = Some(migrated.develop.hash64());
-        }
-        for h in &mut migrated.history {
-            changed |= assign(&mut h.settings, pin);
-        }
-        for v in &mut migrated.versions {
-            changed |= assign(&mut v.settings, pin);
-        }
-        if changed {
-            ops.push(Op::SetDenoiseState {
-                id: p.id,
-                settings: migrated.develop,
-                history: migrated.history,
-                versions: migrated.versions,
-                local_baseline: migrated.local_baseline,
-            });
-        }
-    }
-    ops
-}
-
-pub(crate) use settings::{capture_legacy_pin, ensure_legacy_settings};

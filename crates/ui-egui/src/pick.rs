@@ -103,7 +103,7 @@ enum Then {
     /// The command runs again with the answer under `key`.
     Run { params: Value, key: &'static str, kind: PickKind },
     /// The field takes the chosen paths only in the library where the picker was started.
-    Field { field: Field, library: u64 },
+    Field { field: Field },
 }
 
 /// A dialog that is up for a command or a field. When it closes, the answer is applied.
@@ -111,6 +111,9 @@ pub struct Pending {
     pub command: String,
     then: Then,
     rx: Receiver<Vec<String>>,
+    /// The library open when the dialog was asked for ([`lightcraft_engine::Session::library_generation`]): photo
+    /// ids in `params` are numbered per library, so in another one they name other photos.
+    library: u64,
 }
 
 /// Whether [`start`] showed the dialog.
@@ -130,7 +133,7 @@ fn start(app: &mut LightcraftApp, command: &str, request: PickRequest, then: The
     let Some(show) = app.services.picker.as_mut() else { return Started::No };
     match show(request) {
         Ok(rx) => {
-            app.pending_picks.push(Pending { command: command.to_string(), then, rx });
+            app.pending_picks.push(Pending { command: command.to_string(), then, rx, library: app.session.library_generation() });
             Started::Later
         }
         Err(e) => {
@@ -193,8 +196,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut answered = Vec::new();
     let mut waiting = Vec::new();
     for p in std::mem::take(&mut app.pending_picks) {
-        if let Then::Field { field, library } = &p.then
-            && (*library != app.session.library_generation() || !field.is_open(app))
+        if let Then::Field { field } = &p.then
+            && (p.library != app.session.library_generation() || !field.is_open(app))
         {
             // The owning library or dialog went away: a later answer has nowhere to go.
             log::info!("{}: its library changed or dialog closed while the file dialog was up; its answer is dropped", p.command);
@@ -215,9 +218,16 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     for (p, paths) in answered {
         match p.then {
             Then::Run { params, key, kind } => {
+                if params.get("ids").is_some() && p.library != app.session.library_generation() {
+                    app.toast_error(ctx, crate::i18n::tr("Another library was opened while the dialog was up: nothing was done").to_string());
+                    continue;
+                }
                 let params = with_answer(&params, key, kind, &paths);
                 match app.run(&p.command, params) {
                     Ok(r) => {
+                        if p.command == "photo.moveToFolder" {
+                            crate::panels::left::keep_selection_visible(app);
+                        }
                         if let Some(text) = answered_message(&p.command, &r) {
                             app.toast(ctx, text);
                         }
@@ -225,9 +235,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     Err(e) => app.toast_error(ctx, e),
                 }
             }
-            Then::Field { field, library } => {
+            Then::Field { field } => {
                 // An earlier command answer in this batch may itself have switched libraries.
-                if library == app.session.library_generation() && field.is_open(app) {
+                if p.library == app.session.library_generation() && field.is_open(app) {
                     for path in paths {
                         field::apply(app, ctx, &field, path);
                     }
@@ -242,8 +252,16 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
         "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "photo.moveToFolder" => {
+            Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
+        }
         _ => None,
     }
+}
+
+/// The last part of the folder path `path`, as a toast names it.
+pub fn folder_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().to_string())
 }
 
 #[cfg(test)]
@@ -354,6 +372,45 @@ mod tests {
         let p = with_answer(&json!({"group": "Mine"}), "path", PickKind::Save, &["/tmp/Mine.lcpreset".to_string(), "/tmp/other".to_string()]);
         assert_eq!(p, json!({"group": "Mine", "path": "/tmp/Mine.lcpreset"}));
         assert_eq!(with_answer(&Value::Null, "paths", PickKind::Files, &["a".to_string(), "b".to_string()]), json!({"paths": ["a", "b"]}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Photo ids are numbered per library: a Move to Folder… whose dialog is answered after another library was
+    /// opened would name other photos there. It moves nothing and says why.
+    #[test]
+    fn a_move_answered_after_another_library_opened_moves_nothing() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let into = dir.join("into");
+        std::fs::create_dir_all(&into).unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib-a"), false).unwrap();
+        let first = photo_in(&dir.join("a"));
+        session.execute("library.import", &json!({"paths": [first]})).unwrap();
+        let id = session.active().unwrap().0;
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let a = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            a.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.settle(SETTLE);
+        assert!(matches!(
+            ask(&mut h.app, "photo.moveToFolder", &json!({"ids": [id]}), "folder", PickRequest::folder("Move"), |_| None),
+            Picked::Later
+        ));
+        // while the dialog is up, another library opens, with a photo of the same id
+        h.app.session.open_library(dir.join("lib-b"), false).unwrap();
+        let second = photo_in(&dir.join("b"));
+        h.app.session.execute("library.import", &json!({"paths": [second]})).unwrap();
+        assert_eq!(h.app.session.active().map(|p| p.0), Some(id), "the same number names another photo now");
+        asked.lock().unwrap()[0].1.send(vec![into.to_string_lossy().to_string()]).unwrap();
+        h.settle(SETTLE);
+        assert!(h.app.pending_picks.is_empty());
+        assert!(std::path::Path::new(&first).is_file() && std::path::Path::new(&second).is_file(), "nothing moved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

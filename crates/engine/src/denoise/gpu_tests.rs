@@ -339,6 +339,7 @@ fn builtin_photo_jobs_do_not_share_the_noise_fit() {
         onnx: dir.join("builtin"),
         model: Arc::new(Mutex::new(None)),
         loader: default_loader(),
+        warm_model: Default::default(),
         parallel: 1,
         run_on: RunOn::Cpu,
     };

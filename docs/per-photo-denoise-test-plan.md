@@ -1,4 +1,6 @@
-# R3D: Abnahmeplan für Entrauschung pro Foto
+# Historischer R3D-Abnahmeplan für Entrauschung pro Foto
+
+Seit 0.23 gilt die [offizielle Auswahl pro Foto](denoise.md). Dieser Plan beschreibt die frühere R3D-Implementierung.
 
 Die Erweiterung wird zuerst in einer getrennten Testfassung mit eigener Konfiguration
 und Testbibliothek geprüft. Die installierte App, normale Bibliothek und Originalfotos

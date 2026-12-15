@@ -53,11 +53,12 @@ pub(crate) fn starting_colour(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> (Xy, CameraTransform, Option<CameraLook>, ColourSource) {
-    starting_colour_for(raw, bytes, lens, embedded, true)
+    starting_colour_for(raw, bytes, lens, embedded, false)
 }
 
 /// An imported chart profile sometimes borrows the file's previous tone. The user's colour
-/// selection owns the chroma in that case, including when the imported DCP has no tone curve.
+/// selection owns the chroma in that case. Its render keeps the file's baseline exposure,
+/// so the borrowed tone must also be fitted at file gain.
 pub(crate) fn tone_for_imported_profile(
     raw: &mut RawImage,
     bytes: &[u8],
@@ -65,7 +66,7 @@ pub(crate) fn tone_for_imported_profile(
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> Option<CameraTone> {
     let own = raw.color.clone();
-    let tone = starting_colour_for(raw, bytes, lens, embedded, false).2.map(|look| look.tone);
+    let tone = starting_colour_for(raw, bytes, lens, embedded, true).2.map(|look| look.tone);
     raw.color = own;
     tone
 }
@@ -75,11 +76,12 @@ fn starting_colour_for(
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
-    recover_sony_colour: bool,
+    imported_profile: bool,
 ) -> (Xy, CameraTransform, Option<CameraLook>, ColourSource) {
-    let (xy, t, look, source) = starting_colour_with(
+    let (xy, t, look, source) = starting_colour_at(
+        imported_profile,
         raw,
-        |raw, t| fit_preview(raw, bytes, t, lens, embedded, recover_sony_colour),
+        |raw, t| fit_preview(raw, bytes, t, lens, embedded, !imported_profile),
         |raw, t| monochrome_look(raw, bytes, t, lens, embedded),
         |raw, t| {
             if !file_local_look(raw.format) {
@@ -118,7 +120,20 @@ pub(crate) fn dng_tone_eligible(raw: &RawImage, t: &CameraTransform) -> bool {
 
 /// [`starting_colour`] with the JPEG fit (the look, and whether the JPEG is black and white) and the black-and-white
 /// JPEG's tone fit and the near-black tone fallback passed in (tests pin the order with them).
+#[cfg(test)]
 pub(super) fn starting_colour_with(
+    raw: &mut RawImage,
+    fit: impl FnOnce(&RawImage, &CameraTransform) -> (Option<CameraLook>, bool),
+    monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
+    dark: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
+) -> (Xy, CameraTransform, Option<CameraLook>, ColourSource) {
+    starting_colour_at(false, raw, fit, monochrome, dark)
+}
+
+/// [`starting_colour_with`]; `keep_baseline` leaves the file's baseline exposure on the fit, for a render that keeps it
+/// ([`tone_for_imported_profile`]).
+pub(super) fn starting_colour_at(
+    keep_baseline: bool,
     raw: &mut RawImage,
     fit: impl FnOnce(&RawImage, &CameraTransform) -> (Option<CameraLook>, bool),
     monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
@@ -132,7 +147,16 @@ pub(super) fn starting_colour_with(
     if !t.matrix_is_fallback {
         return (xy, t, None, ColourSource { basis: ColourBasis::FileMatrices, monochrome_tone: false, dro_tone_removed: false, dark_tone: false });
     }
-    let (look, black_and_white) = fit(raw, &t);
+    // A look fitted to the camera's JPEG maps the sensor straight to what the camera shows, brightness included,
+    // so a baseline exposure on top only scales the fit's input. The fit learns the same look, but the fixed
+    // sensor range its pairs are drawn from (`pairs::collect_pairs`) then ends at that much less of the sensor's
+    // range, and the brightest unclipped pixels drop out. A Fujifilm RAF's baseline is the camera's dynamic-range
+    // exposure reduction (+0.72 EV on an X-T50): the chroma curve then saw few of the bright sky pixels that the
+    // camera turns white, and the render left the sky blue. The fit and its render use unit gain; a photo with
+    // no fitted look keeps the baseline. (Only a render that keeps the baseline itself, with the look's tone
+    // under an imported camera profile, asks for the fit to keep it too.)
+    let fitted_at = if keep_baseline { t } else { CameraTransform { baseline_exposure: 0.0, ..t } };
+    let (look, black_and_white) = fit(raw, &fitted_at);
     if let Some(look) = look {
         let basis = if look.provenance.profile {
             raw.metadata
@@ -152,7 +176,7 @@ pub(super) fn starting_colour_with(
             dro_tone_removed: look.provenance.dro_tone_removed,
             dark_tone: look.provenance.dark_tone,
         };
-        return (xy, t, Some(look), source);
+        return (xy, fitted_at, Some(look), source);
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -177,11 +201,8 @@ pub(super) fn starting_colour_with(
     (xy, t, look, source)
 }
 
-/// Additional profile resolution for this proposal's pooled/DNG routes; CR3 keeps Main's route.
+/// Resolve the file or database correction before the pooled and DNG colour fits remove lens opcodes.
 pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<lightcraft_develop::EmbeddedLens> {
-    if raw.format == RawFormat::Cr3 {
-        return None;
-    }
     crate::lens_profiles::for_raw(&raw.info(), || crate::optics_metadata::extract(bytes))
 }
 
@@ -203,7 +224,7 @@ pub(super) fn starting_colour_tags_with_correction(
     bytes: &[u8],
     correction: Option<&lightcraft_develop::EmbeddedLens>,
 ) -> Option<ColorData> {
-    let correction = correction.filter(|_| raw.format != RawFormat::Cr3).map(|correction| lightcraft_develop::EmbeddedLens {
+    let correction = correction.map(|correction| lightcraft_develop::EmbeddedLens {
         vignette: crate::files::embedded_lens(&raw.info()).and_then(|lens| lens.vignette),
         ..*correction
     });

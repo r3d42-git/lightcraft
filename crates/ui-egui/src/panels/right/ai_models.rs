@@ -4,8 +4,11 @@ use serde_json::json;
 pub(super) fn ai_model_management(app: &mut crate::LightcraftApp, ui: &mut egui::Ui, status: &serde_json::Value) {
     let open_key = egui::Id::unique("ai-models-window-open");
     let mut open = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
-    let response = ui.button(crate::i18n::tr("Manage models…"));
-    crate::widgets::register(ui, "aiModelsManage", response.rect);
+    let response = crate::widgets::text_button(ui, "aiModelsManage", crate::i18n::tr("Manage models…"), false);
+    if !ui.is_enabled() || ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    crate::widgets::register_response("aiModelsManage", response.rect, &response);
     if response.clicked() {
         open = true;
     }
@@ -19,19 +22,24 @@ pub(super) fn ai_model_management(app: &mut crate::LightcraftApp, ui: &mut egui:
                 let store = &status["store"];
                 let running = status["running"] == true || app.session.ai_remove.busy();
                 ui.add(egui::Label::new(crate::i18n::tr("Models and compatible runtimes can be imported as separate packages.")).wrap());
-                ui.label(store["root"].as_str().unwrap_or(crate::i18n::tr("AI model folder unavailable")));
+                ui.add(egui::Label::new(store["root"].as_str().unwrap_or(crate::i18n::tr("AI model folder unavailable"))).wrap());
                 ui.add_enabled_ui(!running, |ui| {
                     for (label, widget, command) in [
                         ("Choose existing AI store…", "aiModelsChooseRoot", "aiModels.setRoot"),
                         ("Import AI package…", "aiModelsImport", "aiModels.import"),
                     ] {
-                        let response = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr(label)));
-                        crate::widgets::register(ui, widget, response.rect);
-                        if response.clicked()
-                            && let Some(path) = app.services.pick_folder.as_mut().and_then(|f| f())
-                            && let Err(e) = app.run(command, json!({"path":path}))
-                        {
-                            app.toast(ui.ctx(), e);
+                        let enabled = app.services.picker.is_some() || app.services.pick_folder.is_some();
+                        let button = ui.add_enabled_ui(enabled, |ui| crate::widgets::text_button(ui, widget, crate::i18n::tr(label), false)).inner;
+                        crate::widgets::register_response(widget, button.rect, &button);
+                        if button.clicked() {
+                            let request = crate::pick::PickRequest::folder(crate::i18n::tr(label));
+                            if let crate::pick::Picked::Now(paths) = crate::pick::ask(app, command, &json!({}), "path", request, |services| {
+                                services.pick_folder.as_mut().map(|pick| pick().into_iter().collect())
+                            }) && let Some(path) = paths.first()
+                                && let Err(e) = app.run(command, json!({"path":path}))
+                            {
+                                app.toast(ui.ctx(), e);
+                            }
                         }
                     }
                     if ui.button(crate::i18n::tr("Refresh")).clicked() {
@@ -76,7 +84,7 @@ pub(super) fn ai_model_management(app: &mut crate::LightcraftApp, ui: &mut egui:
                                 }
                             });
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button(crate::i18n::tr("Verify")).clicked() {
                                 let _ = app.run("aiModels.verify", json!({"id":id}));
                             }
@@ -87,7 +95,7 @@ pub(super) fn ai_model_management(app: &mut crate::LightcraftApp, ui: &mut egui:
                         let confirm_id = egui::Id::unique(("ai-model-remove", id));
                         if ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false) {
                             ui.add(egui::Label::new(crate::i18n::tr("Remove this model from disk? Existing photo edits remain available.")).wrap());
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button(crate::i18n::tr("Confirm removal")).clicked() {
                                     let _ = app.run("aiModels.remove", json!({"id":id}));
                                     ui.data_mut(|d| d.remove::<bool>(confirm_id));
@@ -114,21 +122,25 @@ fn runtime_selection(app: &mut crate::LightcraftApp, ui: &mut egui::Ui, model: &
     let current = choices.and_then(|choices| choices.iter().find(|choice| choice["id"] == selected));
     let selected_label = current.map(runtime_label).unwrap_or_else(|| selected.to_owned());
     ui.label(crate::i18n::tr("Runtime"));
-    let response = crate::widgets::combo_box(("ai-runtime", id)).selected_text(selected_label).show_ui(ui, |ui| {
-        for choice in choices.into_iter().flatten() {
-            let runtime_id = choice["id"].as_str().unwrap_or_default();
-            let response = ui.selectable_label(runtime_id == selected, runtime_label(choice));
-            crate::widgets::register(ui, format!("aiModelsRuntimeOption-{id}-{runtime_id}"), response.rect);
-            if response.clicked()
-                && runtime_id != selected
-                && let Err(error) = app.run("aiModels.setRuntime", json!({"modelId":id,"runtimeId":runtime_id}))
-            {
-                app.toast(ui.ctx(), error);
-            }
-        }
-    });
-    crate::widgets::name_combo(&response.response, crate::i18n::tr("Runtime"));
-    crate::widgets::register(ui, format!("aiModelsRuntime-{id}"), response.response.rect);
+    let rows: Vec<_> = choices.into_iter().flatten().filter_map(|row| Some((row["id"].as_str()?, runtime_label(row)))).collect();
+    let prefix = format!("aiModelsRuntimeOption-{id}-");
+    if let Some(runtime_id) = ui
+        .add_enabled_ui(!rows.is_empty(), |ui| {
+            super::crop::ai_picker(
+                ui,
+                &format!("aiModelsRuntime-{id}"),
+                "Runtime",
+                selected,
+                &selected_label,
+                rows.iter().map(|(id, name)| (*id, name.as_str())),
+                Some(&prefix),
+            )
+        })
+        .inner
+        && let Err(error) = app.run("aiModels.setRuntime", json!({"modelId":id,"runtimeId":runtime_id}))
+    {
+        app.toast(ui.ctx(), error);
+    }
     if model["runtime_id"].as_str().is_some_and(|original| original != selected)
         && ui.button(crate::i18n::tr("Use original runtime")).clicked()
         && let Err(error) = app.run("aiModels.setRuntime", json!({"modelId":id,"runtimeId":null}))

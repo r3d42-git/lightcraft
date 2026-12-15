@@ -21,13 +21,22 @@ impl Deref for LightOps {
     }
 }
 
-/// Whether `s` renders `info` with the V4 operators.
+/// Whether `s` renders `info` with the V4 operators (except Apple ProRAW in process V17, whose
+/// Contrast and Blacks run inside [`crate::proraw`]).
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, info.camera_tone.as_ref().is_some_and(|tone| !tone.is_generic()))
+    crate::proraw::active(s, info).is_none()
+        && craft_develop::light_v3::applies(
+            &crate::bridge::to_craft_settings(s),
+            info.raw,
+            info.camera_tone.as_ref().is_some_and(|tone| !tone.is_generic()),
+        )
 }
 
 impl LightOps {
     pub fn new(s: &DevelopSettings, info: &SourceInfo) -> Option<LightOps> {
+        if crate::proraw::active(s, info).is_some() {
+            return None;
+        }
         craft_develop::light_v3::LightOps::new(
             &crate::bridge::to_craft_settings(s),
             info.raw,

@@ -133,7 +133,27 @@ fn the_watermark_image_dialog_does_not_block_and_its_answer_sets_the_image() {
     if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
         opts.watermark = Some(lightcraft_engine::export::Watermark { image: "old.png".into(), ..Default::default() });
     }
+    // The preview takes space when it arrives. Wait for it before scrolling the
+    // export form to the graphic controls, so the button stays put during the press.
+    assert!(h.step_until(T, |h| has(h, "image:exportWatermarkPreview")));
     h.settle(T);
+    // The graphic button may lie above or below the visible part of the scrollable form.
+    let key = "button:exportWmChoose";
+    let center = h.view.ctx.content_rect().center();
+    assert_eq!(h.request("ui.move", json!({"x":center.x, "y":center.y}), T)["ok"], true);
+    for _ in 0..10 {
+        let button = crate::control::widget_rect(&h.app, key).unwrap();
+        let hit = crate::control::widget_hit(&h.app, key);
+        if crate::control::widget_target_visible(&h.view.ctx, hit, button.center()) {
+            break;
+        }
+        let dy = (center.y - button.center().y).clamp(-300.0, 300.0);
+        h.request("ui.scroll", json!({"dy":dy}), T);
+        h.settle(T);
+    }
+    let at = crate::control::widget_rect(&h.app, key).unwrap();
+    let hit = crate::control::widget_hit(&h.app, key);
+    assert!(crate::control::widget_target_visible(&h.view.ctx, hit, at.center()), "button {at:?}, hit {hit:?}, center {center:?}");
     assert_up(&mut h, &asked, &blocked, "button:exportWmChoose", PickKind::File);
     answer(&mut h, &asked, 0, "/logos/new.png");
     match &h.app.ui.dialog {
@@ -512,8 +532,8 @@ fn the_soft_proof_profile_dialog_does_not_block_and_its_answer_is_the_proof() {
     }
     h.app.ui.soft_proof = true;
     h.settle(T);
-    assert!(has(&h, "combo:proofProfile"), "the Soft Proofing strip is on screen: right panel {:?}, view {:?}", h.app.ui.right, h.app.ui.view);
-    click(&mut h, "combo:proofProfile");
+    assert!(has(&h, "dropdown:proofProfile"), "the Soft Proofing strip is on screen: right panel {:?}, view {:?}", h.app.ui.right, h.app.ui.view);
+    click(&mut h, "dropdown:proofProfile");
     click(&mut h, "item:proofProfileOther");
     assert!(!blocked.load(Ordering::SeqCst), "Other… called the synchronous dialog on the UI thread");
     assert_eq!(asked.lock().unwrap().len(), 1);

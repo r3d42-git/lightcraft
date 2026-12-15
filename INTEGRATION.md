@@ -1,3 +1,19 @@
+## v0.23.0 R3D integration (2026-12-15)
+
+The release base is `storytold/lightcraft` tag `v0.23.0` (`4ddea79fa`).
+This update uses the official per-photo denoiser and model selection (#4905),
+CR3 profile alignment (#3138), and pixel sampling with the new renderer.
+R3D adds the Okeinla runtime, camera calibrations, adaptive Auto, original-file
+checks and local and cloud AI retouching. The two camera corrections already
+in the fork (#4975 and #5019) remain on the release base.
+
+The combined R3D library format is 18. The upstream migration can reassign old
+denoise methods to the legacy default, including in history and versions.
+See [AI Denoise](docs/denoise.md). The reader still replays the old R3D
+`SetDenoiseState` journal operation. Retouch rasters require the R3D reader.
+Before opening an existing library, back up the complete library, configuration
+and matching app. Keep that backup for returning to 0.22.
+
 ## v0.19.0 R3D integration (2026-11-07)
 
 The integration parents are the installed 0.18.1 source, including its Sony tone

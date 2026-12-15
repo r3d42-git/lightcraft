@@ -224,6 +224,129 @@ fn set_amount(s: &mut Session, amount: f64) {
 }
 
 #[test]
+fn capturing_the_legacy_model_leaves_unreadable_settings_intact() {
+    let dir = temp_dir("denoise-invalid-settings");
+    let path = dir.join("settings.json");
+    let check_error = || {
+        let error = crate::denoise::capture_legacy_pin(Some(&dir)).unwrap_err();
+        assert!(error.contains(path.to_string_lossy().as_ref()), "{error}");
+        assert!(error.contains("backup") && error.contains("rename") && error.contains("built-in denoiser"), "{error}");
+    };
+    for bytes in [b"{broken".to_vec(), b"{\"model\":7}".to_vec(), vec![b' '; 4097]] {
+        std::fs::write(&path, &bytes).unwrap();
+        check_error();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    // A directory in place of the file causes an I/O error even when the test runs as root.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    check_error();
+    assert!(path.is_dir());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn before_and_hover_render_their_own_denoiser_without_replacing_the_live_source() {
+    let mut x = setup("denoise-before", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"runOn": "cpu"})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let original = x.s.render_now(id, 160, 160).unwrap().image;
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    x.s.execute("denoise.clear", &json!({})).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    let current = x.s.render_now(id, 160, 160).unwrap().image;
+    assert_ne!(original.data, current.data);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let missing_variant = x.s.variant_job(id, &saved, 160).unwrap();
+    let missing_key = missing_variant.key;
+    assert_ne!(missing_variant.run().rendered.unwrap().image.data, original.data);
+    x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
+    let runs = x.runs.load(Ordering::Relaxed);
+    let before = x.s.render_job(id, 160, 160, true, true).unwrap().run();
+    assert!(x.runs.load(Ordering::Relaxed) > runs, "the historical model remade its missing product");
+    assert_eq!(before.rendered.as_ref().unwrap().image.data, original.data);
+    x.s.accept(&before);
+    let hover = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    assert_eq!(hover.rendered.as_ref().unwrap().image.data, original.data);
+    x.s.accept(&hover);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let variant = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(variant.key, missing_key, "a plain placeholder cannot stand in for the finished version thumbnail");
+    assert_eq!(variant.run().rendered.unwrap().image.data, original.data);
+    assert_eq!(x.s.render_now(id, 160, 160).unwrap().image.data, current.data);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_late_render_cannot_restore_an_evicted_historical_product() {
+    let mut x = setup("denoise-late-product", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    let product = x.s.media.denoise.spec(id).unwrap().product.clone();
+    let late = x.s.render_job(id, 160, 160, false, true).unwrap().run();
+    assert!(late.loaded.as_ref().unwrap().denoised.is_some());
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let ready = x.s.variant_job(id, &saved, 160).unwrap().key;
+    x.s.denoise_evict_to(0, None);
+    let missing = x.s.variant_job(id, &saved, 160).unwrap().key;
+    assert_ne!(missing, ready);
+
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "accept cannot resurrect an evicted product");
+    std::fs::write(&product, b"incomplete product").unwrap();
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "the file must match its product key");
+    assert!(x.s.media.denoise.spec(id).is_none());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
+    let mut x = setup("denoise-pending-variant", true);
+    let id = photo(&x.s);
+    let plain = x.s.develop_of(id).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let plain_key = x.s.variant_job(id, &plain, 160).unwrap().key;
+    let expected = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run().rendered.unwrap().image;
+    let pending = x.s.variant_job(id, &saved, 160).unwrap();
+    let old_texture = pending.key;
+    let (cache, key) = pending.cache.clone().unwrap();
+    let generation = pending.cache_generation;
+    assert_eq!(x.s.execute("denoise.clear", &json!({})).unwrap()["deleted"], 1);
+
+    let fallback = pending.run();
+    assert!(fallback.loaded.unwrap().denoised.is_none());
+    assert_ne!(fallback.rendered.unwrap().image.data, expected.data);
+    assert!(cache.get_at(generation, key).is_none(), "the plain fallback must not occupy the denoised thumbnail's key");
+
+    x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
+    let made = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    x.s.accept(&made);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let restored = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(restored.key, old_texture, "the frontend must request a new texture after the product is remade");
+    assert_eq!(restored.cache.as_ref().unwrap().1, key, "the disk thumbnail still identifies the same pixels");
+    assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
+    assert_eq!(x.s.variant_job(id, &plain, 160).unwrap().key, plain_key);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let mut x = setup("model", false);
     let onnx = model_files(&x.dir, "stand-in");
@@ -252,8 +375,8 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     x.s.execute("denoise.models.select", &json!({"id": "stand-in"})).unwrap();
     assert!(x.s.denoise.active.is_some());
     let r = x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
-    assert_eq!(r["model"], "stand-in");
-    assert!(x.s.denoise.active.is_none(), "removed default remains unavailable");
+    assert_eq!(r["model"], Value::Null);
+    assert_eq!(x.s.denoise.active.as_ref().map(|a| a.id.as_str()), Some("builtin"));
     assert!(!x.dir.join("denoise-models").join("stand-in").exists());
     // ids that are not folder names, and folders that are not models, are never touched
     for bad in ["../library", "", "a/b", "settings.json"] {
@@ -534,6 +657,7 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),
+        warm_model: Default::default(),
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
@@ -604,6 +728,7 @@ fn two_threads_making_the_same_picture_make_it_once() {
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),
+        warm_model: Default::default(),
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
@@ -931,6 +1056,40 @@ fn without_a_models_folder_the_cache_still_obeys_the_default_limit() {
 }
 
 #[test]
+fn a_preset_enabling_denoise_at_zero_remembers_the_current_model() {
+    let mut x = setup("preset-denoise-at-zero", true);
+    let id = photo(&x.s);
+    let preset = x.dir.join("enabled.lcpreset");
+    let settings = json!({"id":"enabled", "name":"Enabled", "group":"Test", "settings":{"enhance":{"denoise_on":true,"denoise":0}}});
+    std::fs::write(&preset, settings.to_string()).unwrap();
+    x.s.execute("preset.import", &json!({"paths":[preset]})).unwrap();
+    x.s.execute("preset.apply", &json!({"id":"enabled","ids":[id.0]})).unwrap();
+
+    let edit = x.s.develop_of(id).unwrap();
+    assert!(edit.enhance.denoise_enabled() && edit.denoise_amount() == 0.0);
+    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
+    x.s.execute("develop.set", &json!({"control":"enhance.denoise","value":20,"ids":[id.0]})).unwrap();
+    let info = x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap();
+    assert_eq!(info["model"]["id"], "stand-in", "raising the amount uses the model chosen when the preset enabled denoise");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changing_the_default_keeps_an_edited_photos_export() {
+    let mut x = setup("pinned-export", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    let opts = ExportOptions::default();
+    let original = export_photo(&mut x.s, id, &opts, 1).unwrap().bytes;
+    x.s.execute("denoise.models.select", &json!({"id": null})).unwrap();
+    let after = export_photo(&mut x.s, id, &opts, 1).unwrap().bytes;
+    assert!(original == after, "changing the default changed a previous edit's export");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn photo_model_choice_is_undoable_and_default_changes_do_not_reinterpret_it() {
     let mut x = setup("per-photo-choice", true);
     let id = photo(&x.s);
@@ -944,10 +1103,10 @@ fn photo_model_choice_is_undoable_and_default_changes_do_not_reinterpret_it() {
     x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
     assert_eq!(x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap()["model"]["id"], "stand-in");
     x.s.undo_step().unwrap();
-    assert!(x.s.develop_of(id).unwrap().denoise_model.is_none());
+    assert!(x.s.develop_of(id).unwrap().enhance.denoise_model.is_none());
     x.s.redo_step().unwrap();
     x.s.execute("denoise.toggle", &json!({"id":id.0,"enabled":true})).unwrap();
-    assert_eq!(x.s.develop_of(id).unwrap().denoise_model.as_ref().unwrap().id, "stand-in");
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
     let snapshot = (*x.s.develop_of(id).unwrap()).clone();
     x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
     let (old, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
@@ -957,81 +1116,6 @@ fn photo_model_choice_is_undoable_and_default_changes_do_not_reinterpret_it() {
     x.s.execute("denoise.models.remove", &json!({"id":"stand-in"})).unwrap();
     assert!(matches!(x.s.denoise_for_export(id,&snapshot),Err(e) if e.contains("unavailable")));
     assert!(x.s.denoise_for_export(id, &current).is_ok(), "an available per-photo model survives unavailable global default");
-    x.s.close_library().unwrap();
-    let _ = std::fs::remove_dir_all(x.dir);
-}
-
-#[test]
-fn legacy_pin_migration_preserves_history_versions_timestamps_and_survives_restart() {
-    use lightcraft_catalog::{HistoryStep, Op, Version};
-    let mut x = setup("per-photo-migrate", true);
-    std::fs::write(x.dir.join("denoise-models/settings.json"), br#"{"model":"stand-in"}"#).unwrap();
-    x.s.set_denoise_models_dir(Some(x.dir.join("denoise-models")));
-    let id = photo(&x.s);
-    let mut legacy = (*x.s.develop_of(id).unwrap()).clone();
-    legacy.enhance.denoise = 77.0;
-    legacy.enhance.denoise_on = Some(false);
-    legacy.denoise_model = None;
-    let legacy = Arc::new(legacy);
-    let untouched = Arc::new(lightcraft_develop::DevelopSettings::default());
-    x.s.commit(
-        "legacy fixture",
-        Op::Batch {
-            ops: vec![
-                Op::SetDevelop { id, settings: legacy.clone(), label: "Legacy".into(), edited: Some("2020-01-02T03:04:05Z".into()) },
-                Op::SetHistory {
-                    id,
-                    history: vec![
-                        HistoryStep { label: "First".into(), settings: untouched },
-                        HistoryStep { label: "Saved".into(), settings: legacy.clone() },
-                    ],
-                },
-                Op::SetVersions {
-                    id,
-                    versions: vec![Version { name: "Old snapshot".into(), created: "2020".into(), settings: legacy, auto: false }],
-                },
-            ],
-        },
-    )
-    .unwrap();
-    x.s.close_library().unwrap();
-    drop(x.s);
-    let mut s = Session::new().with_fs();
-    s.set_denoise_models_dir(Some(x.dir.join("denoise-models")));
-    s.open_library(x.dir.join("library"), false).unwrap();
-    let p = s.catalog.photo(id).unwrap();
-    let pin = p.develop.denoise_model.clone().unwrap();
-    assert_eq!(pin.id, "stand-in");
-    assert_eq!(p.edited.as_deref(), Some("2020-01-02T03:04:05Z"));
-    assert_eq!(p.history.len(), 2);
-    assert_eq!(p.history[1].label, "Saved");
-    assert_eq!(p.history[1].settings.denoise_model.as_ref(), Some(&pin));
-    assert!(p.history[0].settings.denoise_model.is_none(), "never enabled histories remain unassigned");
-    assert_eq!(p.versions[0].settings.denoise_model.as_ref(), Some(&pin));
-    s.execute("denoise.models.select", &json!({"id":null})).unwrap();
-    s.close_library().unwrap();
-    s.open_library(x.dir.join("library"), false).unwrap();
-    assert_eq!(
-        s.catalog.photo(id).unwrap().develop.denoise_model.as_ref(),
-        Some(&pin),
-        "portable persisted identity survives changed global default"
-    );
-    s.close_library().unwrap();
-    let _ = std::fs::remove_dir_all(x.dir);
-}
-
-#[test]
-fn rawnind_install_suggests_default_but_respects_explicit_builtin_and_existing_photo() {
-    let mut x = setup("per-photo-rawnind", false);
-    let id = photo(&x.s);
-    x.s.execute("denoise.toggle", &json!({"id":id.0,"enabled":true})).unwrap();
-    let model = model_files(&x.dir, "rawnind-bayer");
-    x.s.execute("denoise.models.install", &json!({"path":model,"acknowledged":true,"activate":false})).unwrap();
-    let info = x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap();
-    assert_eq!(info["model"]["id"], "builtin");
-    assert_eq!(info["defaultModel"], "rawnind-bayer");
-    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
-    assert_eq!(x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap()["defaultModel"], "builtin");
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
@@ -1048,8 +1132,8 @@ fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
     let model = model_files(&x.dir, "other-model");
     x.s.execute("denoise.models.install", &json!({"path":model,"acknowledged":true})).unwrap();
     x.s.execute("denoise.toggle", &json!({"id":second.0,"enabled":true})).unwrap();
-    assert_eq!(x.s.develop_of(first).unwrap().denoise_model.as_ref().unwrap().id, "stand-in");
-    assert_eq!(x.s.develop_of(second).unwrap().denoise_model.as_ref().unwrap().id, "other-model");
+    assert_eq!(x.s.develop_of(first).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    assert_eq!(x.s.develop_of(second).unwrap().enhance.denoise_model.as_ref().unwrap().id, "other-model");
     x.s.execute("denoise.queue", &json!({"ids":[first.0,second.0]})).unwrap();
     pump_until_ready(&mut x.s, 2);
     assert_ne!(x.s.media.denoise.spec(first).unwrap().key, x.s.media.denoise.spec(second).unwrap().key);
@@ -1067,91 +1151,16 @@ fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
-#[test]
-fn migration_is_atomic_on_append_failure_and_preserves_memberships_cursor_and_baseline() {
-    use lightcraft_catalog::journal::Journal;
-    use lightcraft_catalog::{Album, AlbumId, Catalog, HistoryStep, MemStore, Op, PhotoId, Stack, StackId, Store};
-    #[derive(Clone)]
-    struct FailAppend {
-        files: MemStore,
-        fail: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl Store for FailAppend {
-        fn read(&mut self, n: &str) -> std::io::Result<Option<Vec<u8>>> {
-            self.files.read(n)
-        }
-        fn write_atomic(&mut self, n: &str, b: &[u8]) -> std::io::Result<()> {
-            self.files.write_atomic(n, b)
-        }
-        fn append(&mut self, n: &str, b: &[u8]) -> std::io::Result<()> {
-            if self.fail.load(Ordering::Relaxed) {
-                self.files.append(n, &b[..b.len() / 2])?;
-                Err(std::io::Error::other("synthetic full disk"))
-            } else {
-                self.files.append(n, b)
-            }
-        }
-        fn truncate(&mut self, n: &str, len: u64) -> std::io::Result<()> {
-            self.files.truncate(n, len)
-        }
-        fn describe(&self) -> String {
-            "denoise migration failure fixture".into()
-        }
-    }
-    let x = setup("migration-atomic", true);
-    let mut p = (**x.s.catalog.photos().next().unwrap()).clone();
-    let first = p.id;
-    Arc::make_mut(&mut p.develop).enhance.denoise = 50.0;
-    p.local_baseline = Some(p.develop.hash64());
-    p.history =
-        vec![HistoryStep { label: "Before".into(), settings: p.develop.clone() }, HistoryStep { label: "After".into(), settings: p.develop.clone() }];
-    p.history_cursor = Some(0);
-    let mut second = p.clone();
-    second.id = PhotoId(first.0 + 1);
-    let mut cat = Catalog::new();
-    cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    cat.apply(Op::AddPhoto { photo: Box::new(second) }).unwrap();
-    let mut album = Album::new(AlbumId(1), "Keep membership");
-    album.photos = vec![first];
-    album.cover = Some(first);
-    cat.apply(Op::AddAlbum { album: album.clone() }).unwrap();
-    let stack = Stack { id: StackId(1), photos: vec![first, PhotoId(first.0 + 1)], collapsed: true };
-    cat.apply(Op::AddStack { stack: stack.clone() }).unwrap();
-    let files = MemStore::new();
-    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let store = FailAppend { files: files.clone(), fail: fail.clone() };
-    let (mut journal, _, _) = Journal::open(Box::new(store.clone())).unwrap();
-    journal.snapshot(&cat).unwrap();
-    let pin = crate::denoise::legacy_pin(Some(&x.dir.join("denoise-models")));
-    let ops = crate::denoise::migrate_legacy(&cat, &pin);
-    fail.store(true, Ordering::Relaxed);
-    assert!(journal.append(&ops).is_err());
-    assert!(cat.photo(first).unwrap().develop.denoise_model.is_none());
-    drop(journal);
-    fail.store(false, Ordering::Relaxed);
-    let (mut journal, mut recovered, _) = Journal::open(Box::new(store)).unwrap();
-    assert!(recovered.photo(first).unwrap().develop.denoise_model.is_none(), "failed migration did not alter persisted settings");
-    journal.append(&ops).unwrap();
-    for op in ops {
-        recovered.apply(op).unwrap();
-    }
-    assert_eq!(recovered.album(AlbumId(1)), Some(&album));
-    assert_eq!(recovered.stack(StackId(1)), Some(&stack));
-    let p = recovered.photo(first).unwrap();
-    assert_eq!(p.history_cursor, Some(0));
-    assert_eq!(p.local_baseline, Some(p.develop.hash64()), "unchanged local baseline remains equal after pin capture");
-    assert!(crate::denoise::migrate_legacy(&recovered, &pin).is_empty(), "migration is idempotent");
-    drop(journal);
-    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
-    assert_eq!(reopened.photo(first).unwrap().develop.denoise_model.as_ref(), Some(&pin));
-    drop(x.s);
-    let _ = std::fs::remove_dir_all(x.dir);
+fn watch_next_denoise_outcome(s: &mut Session) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.denoise.next_outcome_ready = Some(tx);
+    rx
 }
 
 #[test]
 fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
+    let timeout = denoise_ready_timeout();
     let mut x = setup("per-photo-inflight", true);
     let id = photo(&x.s);
     set_amount(&mut x.s, 80.0);
@@ -1163,50 +1172,47 @@ fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
     let runs = x.runs.clone();
     x.s.denoise.loader = Arc::new(move |_, _| {
         entered_tx.send(()).map_err(|e| e.to_string())?;
-        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
         Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
     });
+    let finished = watch_next_denoise_outcome(&mut x.s);
     x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
     x.s.execute("denoise.pump", &json!({"pace":"full"})).unwrap();
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let oldkey = x.s.denoise_running_product().unwrap().1;
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
     x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
     release_tx.send(()).unwrap();
-    for _ in 0..1000 {
-        x.s.denoise_pump(crate::denoise::Pace::Pause);
-        if x.s.denoise_running_json().is_null() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(x.s.denoise_running_json().is_null());
+    assert!(!lightcraft_denoise::product::is_current(&product, &oldkey), "cancellation during loading must prevent the old product write");
     assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     assert_eq!(x.s.denoise_made(), 0, "old model result cannot count as the new photo edit");
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
     x.s.undo_step().unwrap();
-    assert_eq!(x.s.develop_of(id).unwrap().denoise_model.as_ref().unwrap().id, "stand-in");
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]
-fn old_explicit_lightcraft_default_and_legacy_edits_survive_rawnind_install() {
-    use lightcraft_catalog::Op;
-    let mut x = setup("per-photo-old-default", false);
+fn changing_photo_pin_discards_a_finished_result_before_the_next_pump() {
+    let mut x = setup("per-photo-unpolled", true);
     let id = photo(&x.s);
-    let lightcraft = model_files(&x.dir, "lightcraft-bayer");
-    x.s.execute("denoise.models.install", &json!({"path":lightcraft,"acknowledged":true})).unwrap();
-    // Prior settings had no explicit/default distinction.
-    std::fs::write(x.dir.join("denoise-models/settings.json"), br#"{"model":"lightcraft-bayer"}"#).unwrap();
-    let mut d = (*x.s.develop_of(id).unwrap()).clone();
-    d.enhance.denoise = 65.0;
-    x.s.commit("old edit", Op::SetDevelop { id, settings: Arc::new(d), label: "Legacy".into(), edited: None }).unwrap();
-    let raw = model_files(&x.dir, "rawnind-bayer");
-    x.s.execute("denoise.models.install", &json!({"path":raw,"acknowledged":true})).unwrap();
-    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "lightcraft-bayer");
-    x.s.close_library().unwrap();
-    x.s.open_library(x.dir.join("library"), false).unwrap();
-    assert_eq!(x.s.develop_of(id).unwrap().denoise_model.as_ref().unwrap().id, "lightcraft-bayer");
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto":false})).unwrap();
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
+    finished.recv_timeout(denoise_ready_timeout()).expect("worker did not report its outcome");
+    assert!(lightcraft_denoise::product::is_current(&product, &oldkey), "the old model successfully wrote a real product");
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(x.s.denoise_running_json().is_null());
+    assert_eq!(x.s.denoise_made(), 0, "a completed result for the old model must be discarded");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
+    assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }
@@ -1231,9 +1237,110 @@ fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model(
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// A prepared view whose photo has a denoised picture, opened again: until the first pump has indexed the library's
+/// denoised pictures, no render counts the picture, so the view's keys would look changed. The background
+/// preparation waits for the index instead of building the whole view again and keeping a marker of it; once the
+/// index is there, the view is recognised as prepared (spot-checked) and nothing starts.
+#[test]
+fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothing() {
+    let x = setup("prep-denoise-index", true);
+    let (dir, mut s, runs) = (x.dir.clone(), x.s, x.runs.clone());
+    // two more raw photos, so the user can step through three
+    let originals = dir.join("originals");
+    let more: Vec<String> = [(176, "ramp-2.dng"), (160, "ramp-3.dng")]
+        .into_iter()
+        .map(|(w, name)| {
+            std::fs::write(originals.join(name), ramp_dng(w, 160, "RGGB")).unwrap();
+            originals.join(name).to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": more})).unwrap();
+    let mut ids: Vec<(String, lightcraft_catalog::PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    let ids: Vec<lightcraft_catalog::PhotoId> = ids.into_iter().map(|(_, id)| id).collect();
+    // the first photo's denoised picture made
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    set_amount(&mut s, 80.0);
+    pump_until_ready(&mut s, 1);
+    let denoised = |s: &Session| s.media.denoise_salt(ids[0], &s.catalog.photo(ids[0]).unwrap().develop);
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture");
+    // the view prepared and remembered
+    let b = super::preview_prep::prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    // opened again: the denoised pictures aren't indexed yet
+    let mut s = Session::new().with_fs();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&runs);
+    s.open_library(dir.join("library"), false).unwrap();
+    assert!(s.denoise_index_pending(), "just opened");
+    assert_eq!(denoised(&s), 0, "not counted by a render yet");
+    let mode = crate::prep::Mode::Library;
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "no build while the index waits");
+    assert_eq!(s.prep.prepared, [kept], "nor another marker");
+    assert!(crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "nothing looked at yet");
+
+    // indexed by the pump: the same denoised picture counts again, and the view is the prepared one
+    s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(!s.denoise_index_pending());
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture again");
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.preview_build.is_none(), "prepared: nothing to build");
+    assert_eq!(s.prep.prepared, [kept]);
+    assert!(!crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "recognised as prepared and spot-checked");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rawnind_install_respects_activate_and_existing_photo() {
+    let mut x = setup("per-photo-rawnind", false);
+    let id = photo(&x.s);
+    x.s.execute("denoise.toggle", &json!({"id":id.0,"enabled":true})).unwrap();
+    let model = model_files(&x.dir, "rawnind-bayer");
+    x.s.execute("denoise.models.install", &json!({"path":model,"acknowledged":true,"activate":false})).unwrap();
+    assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["model"]["id"], "builtin");
+    x.s.execute("denoise.models.select", &json!({"id":"rawnind-bayer"})).unwrap();
+    assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["model"]["id"], "rawnind-bayer");
+    assert_eq!(x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap()["model"]["id"], "builtin");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn rawnind_install_changes_the_default_but_preserves_the_legacy_lightcraft_edit() {
+    use lightcraft_catalog::Op;
+    let mut x = setup("per-photo-old-default", false);
+    let id = photo(&x.s);
+    let lightcraft = model_files(&x.dir, "lightcraft-bayer");
+    x.s.execute("denoise.models.install", &json!({"path":lightcraft,"acknowledged":true})).unwrap();
+    // Simulate settings from before the first library migration.
+    std::fs::write(x.dir.join("denoise-models/settings.json"), br#"{"model":"lightcraft-bayer"}"#).unwrap();
+    let mut d = (*x.s.develop_of(id).unwrap()).clone();
+    d.enhance.denoise = 65.0;
+    x.s.commit("old edit", Op::SetDevelop { id, settings: Arc::new(d), label: "Legacy".into(), edited: None }).unwrap();
+    let raw = model_files(&x.dir, "rawnind-bayer");
+    x.s.execute("denoise.models.install", &json!({"path":raw,"acknowledged":true})).unwrap();
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "rawnind-bayer");
+    x.s.close_library().unwrap();
+    mark_legacy_catalog(&x.dir.join("library"));
+    x.s.open_library(x.dir.join("library"), false).unwrap();
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "lightcraft-bayer");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn unopened_legacy_libraries_use_the_original_global_identity_after_default_changes_and_restart() {
-    use lightcraft_catalog::journal::{Journal, SNAPSHOT};
+    use lightcraft_catalog::journal::Journal;
     use lightcraft_catalog::{Catalog, FsStore, HistoryStep, Op, Version};
     for old in ["builtin", "lightcraft-bayer"] {
         let mut x = setup(&format!("frozen-legacy-{old}"), false);
@@ -1245,13 +1352,13 @@ fn unopened_legacy_libraries_use_the_original_global_identity_after_default_chan
             std::fs::write(models.join("settings.json"), serde_json::to_vec(&json!({"model":old})).unwrap()).unwrap();
         }
         x.s.set_denoise_models_dir(Some(models.clone()));
-        let original = crate::denoise::read_settings(&models).legacy_model.unwrap();
+        let original = crate::denoise::capture_legacy_pin(Some(&models)).unwrap();
         assert_eq!(original.id, old);
         // Another library has never been opened by the new build. Its snapshots/history are still unassigned.
         let mut p = (**x.s.catalog.photos().next().unwrap()).clone();
         let id = p.id;
         Arc::make_mut(&mut p.develop).enhance.denoise = 60.0;
-        assert!(p.develop.denoise_model.is_none());
+        assert!(p.develop.enhance.denoise_model.is_none());
         p.history = vec![HistoryStep { label: "Old edit".into(), settings: p.develop.clone() }];
         p.versions = vec![Version { name: "Old snapshot".into(), created: "2020".into(), settings: p.develop.clone(), auto: false }];
         let mut old_catalog = Catalog::new();
@@ -1261,10 +1368,7 @@ fn unopened_legacy_libraries_use_the_original_global_identity_after_default_chan
         let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
         journal.snapshot(&old_catalog).unwrap();
         drop(journal);
-        let snapshot = other.join(SNAPSHOT);
-        let mut data: Value = serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
-        data["version"] = json!(9);
-        std::fs::write(snapshot, serde_json::to_vec(&data).unwrap()).unwrap();
+        mark_legacy_catalog(&other);
         let raw = model_files(&x.dir, "rawnind-bayer");
         x.s.execute("denoise.models.install", &json!({"path":raw,"acknowledged":true})).unwrap();
         x.s.execute("denoise.models.select", &json!({"id":"rawnind-bayer"})).unwrap();
@@ -1276,14 +1380,21 @@ fn unopened_legacy_libraries_use_the_original_global_identity_after_default_chan
         s.set_denoise_models_dir(Some(models.clone()));
         s.open_library(&other, false).unwrap();
         let p = s.catalog.photo(id).unwrap();
-        assert_eq!(p.develop.denoise_model.as_ref(), Some(&original));
-        assert_eq!(p.history[0].settings.denoise_model.as_ref(), Some(&original));
-        assert_eq!(p.versions[0].settings.denoise_model.as_ref(), Some(&original));
+        assert_eq!(p.develop.enhance.denoise_model.as_ref(), Some(&original));
+        assert_eq!(p.history[0].settings.enhance.denoise_model.as_ref(), Some(&original));
+        assert_eq!(p.versions[0].settings.enhance.denoise_model.as_ref(), Some(&original));
         s.close_library().unwrap();
         s.execute("denoise.models.select", &json!({"id":null})).unwrap();
         s.open_library(&other, false).unwrap();
-        assert_eq!(s.catalog.photo(id).unwrap().develop.denoise_model.as_ref(), Some(&original));
+        assert_eq!(s.catalog.photo(id).unwrap().develop.enhance.denoise_model.as_ref(), Some(&original));
         s.close_library().unwrap();
         let _ = std::fs::remove_dir_all(x.dir);
     }
+}
+
+fn mark_legacy_catalog(library: &Path) {
+    let path = library.join(lightcraft_catalog::journal::SNAPSHOT);
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["version"] = json!(9);
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
 }

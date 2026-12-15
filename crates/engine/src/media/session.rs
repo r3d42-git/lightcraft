@@ -26,6 +26,24 @@ impl crate::Session {
         Some(job)
     }
 
+    /// A historical edit may need a different denoised source than the one indexed for the live edit.
+    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel) -> (SourceRef, u64) {
+        let mut q = p.clone();
+        q.develop = settings.clone();
+        if settings.denoise_amount() > 0.0 && settings.enhance.denoise_model != p.develop.enhance.denoise_model {
+            self.denoise_refresh_active(false);
+            let wanted = self.denoise_for_settings(&q, settings, self.denoise_auto()).ok().flatten();
+            let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
+            let mut source = self.media.source_ref_uncached(&q, level);
+            if let SourceRef::File { denoise, .. } = &mut source {
+                *denoise = wanted;
+            }
+            (source, salt)
+        } else {
+            (self.media.source_ref(&q, level), self.media.denoise_salt(p.id, settings))
+        }
+    }
+
     fn build_job(
         &mut self,
         id: PhotoId,
@@ -43,25 +61,31 @@ impl crate::Session {
             source_edge_needed(&p, &settings, apply_crop, max_w.max(max_h))
         });
         // the Before side develops with the Before settings' camera profile (or none), not the edit's
-        let mut decoded_photo = p.clone();
-        if before {
-            Arc::make_mut(&mut decoded_photo).develop = settings.clone();
-        }
-        let source = self.media.source_ref(&decoded_photo, level);
+        let (source, denoise_salt) = if before {
+            self.snapshot_source(&p, &settings, level)
+        } else {
+            (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
+        };
         let request = RenderRequest { apply_crop, ..RenderRequest::fit(max_w, max_h) };
         // the photo id is part of the key: two photos with the same settings and size must not
         // share a result (a view slot showing photo A would otherwise look current for photo B)
         // …and so is the file's content: a file changed on disk (Reload) renders afresh
         let content_key = content_key(&p);
         let content = Hasher128::new().str(&content_key).finish().0 as u64;
-        let source_key = self.media.source_identity(&decoded_photo);
+        let source_key = if before {
+            let mut snapshot = (*p).clone();
+            snapshot.develop = settings.clone();
+            self.media.source_identity(&snapshot)
+        } else {
+            self.media.source_identity(&p)
+        };
         let decoder = super::quick::decoder_key(&p);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash =
             if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
         // AI Defringe's correction, when it is on and made: its key is part of the render's
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
-        let salt = self.media.denoise_salt(id, &settings) ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
+        let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let key = settings_hash
@@ -72,10 +96,11 @@ impl crate::Session {
             ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ content.rotate_left(17)
             ^ salt
+            ^ self.denoise.texture_epoch(denoise_salt)
             ^ profile_salt.rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43);
-        let cache = thumb_bucket.filter(|_| !legacy_lens(&p)).map(|b| {
+        let thumb_key = |b: usize| {
             let mut k = Hasher128::new();
             k.str(&content_key).u64(settings_hash).u64(b as u64).u64(RENDER_CACHE_VERSION);
             with_process(&mut k, &settings).u64(crate::camera_profiles::cache_key());
@@ -94,7 +119,16 @@ impl crate::Session {
             if decoder != 0 {
                 k.str("decoder").u64(decoder);
             }
-            (self.media.rendered.clone(), k.finish())
+            k.finish()
+        };
+        let cache = thumb_bucket.filter(|_| !legacy_lens(&p)).map(|b| (self.media.rendered.clone(), thumb_key(b)));
+        // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
+        // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
+        // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
+        // answer a smaller one
+        let cache_only = thumb_bucket.map(|b| {
+            let largest = THUMB_SIZES[THUMB_SIZES.len() - 1];
+            super::render::CacheOnly { check: self.media.online_only, larger: (b < largest).then(|| thumb_key(largest)) }
         });
         Some(RenderJob {
             request_id: 0,
@@ -117,6 +151,8 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
+            cache_only,
         })
     }
 
@@ -126,13 +162,11 @@ impl crate::Session {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         // the source as these settings develop it: another camera profile (or none) decodes anew
         let mut p = (**self.catalog.photo(id)?).clone();
-        let own_identity = self.media.source_identity(&p);
-        p.develop = Arc::new(settings.clone());
-        if self.media.source_identity(&p) != own_identity {
-            job.source = self.media.source_ref(&p, job.level);
-        }
-        job.source_key = Some(self.media.source_identity(&p));
         job.settings = Arc::new(settings.clone());
+        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level);
+        job.source = source;
+        p.develop = job.settings.clone();
+        job.source_key = Some(self.media.source_identity(&p));
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
@@ -141,6 +175,8 @@ impl crate::Session {
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
         let decoder = super::quick::decoder_key(&p);
         job.key = settings.hash64()
+            ^ denoise_salt
+            ^ self.denoise.texture_epoch(denoise_salt)
             ^ crate::files::hot_pixel_key(settings)
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
@@ -237,13 +273,18 @@ impl crate::Session {
         let mut p = (**self.catalog.photo(id)?).clone();
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
-        // decoded as these settings develop it (their camera profile, or none)
-        p.develop = Arc::new(settings.clone());
-        let source = self.media.source_ref(&p, level);
+        let settings = Arc::new(settings.clone());
+        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level);
+        p.develop = settings.clone();
         // with AI Defringe's correction when these settings use it and it is made
-        let ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
-        let ck =
-            Self::with_ai_defringe(Self::variant_key(&p, settings, edge, self.media.camera_profile_salt(&settings.profile.id)), ai_defringe.as_ref());
+        let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
+        let mut ck = Self::with_ai_defringe(
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            ai_defringe.as_ref(),
+        );
+        if denoise_salt != 0 {
+            ck = Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish();
+        }
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
@@ -253,9 +294,9 @@ impl crate::Session {
             source,
             origin: p.source.clone(),
             info: source_info(&p),
-            settings: Arc::new(settings.clone()),
+            settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
-            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
+            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
             cache: (!legacy_lens(&p)).then_some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
@@ -265,6 +306,8 @@ impl crate::Session {
             preview_cut: None,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
+            cache_only: None,
         })
     }
 
@@ -328,6 +371,8 @@ impl crate::Session {
             preview_cut,
             display_fit: None,
             ai_defringe,
+            curve_input: None,
+            cache_only: None,
         })
     }
 
@@ -352,15 +397,24 @@ impl crate::Session {
     /// key, [`Self::variant_key`]): a view rendered before the photo's AI Denoise result was there is
     /// not shown as the denoised one.
     pub(crate) fn view_key(&self, p: &Photo, apply_crop: bool) -> Hash128 {
-        let salt = self.media.denoise_salt(p.id, &p.develop) ^ self.aidefringe_salt(p).rotate_left(11);
+        self.view_key_with(p, apply_crop, p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
+    }
+
+    /// [`Self::view_key`] with the hash of `p`'s settings (`hash64() ^ hot_pixel_key`) already
+    /// worked out: for the keys of many photos, most of which share their settings.
+    pub(crate) fn view_key_with(&self, p: &Photo, apply_crop: bool, settings_hash: u64) -> Hash128 {
+        self.view_key_defringed(p, apply_crop, settings_hash, self.aidefringe_salt(p))
+    }
+
+    /// [`Self::view_key_with`] with what AI Defringe adds given: the renderer's key takes
+    /// [`Self::aidefringe_salt`] (the correction in memory now); what is kept across sessions takes
+    /// [`Self::aidefringe_identity`] (the correction, wherever it is).
+    pub(crate) fn view_key_defringed(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
+        let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
 
         let mut k = Hasher128::new();
-        k.str(&content_key(p))
-            .str("view")
-            .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION);
+        k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
         if salt != 0 {
             k.u64(salt);
@@ -537,6 +591,7 @@ impl crate::Session {
             embedded_on_disk: false,
             minimum_embedded_edge: None,
             small: apply_crop.then(|| Box::new(small)),
+            cache_only: None,
         })
     }
 
@@ -562,6 +617,7 @@ impl crate::Session {
             embedded_on_disk: false,
             minimum_embedded_edge: None,
             small: None,
+            cache_only: None,
         })
     }
 
@@ -588,6 +644,10 @@ impl crate::Session {
             embedded_on_disk: true,
             minimum_embedded_edge: None,
             small: Some(Box::new(job.clone())),
+            cache_only: job.cache_only.zip(match &job.origin {
+                Source::File { path } => Some(path.clone()),
+                _ => None,
+            }),
         })
     }
 
@@ -605,19 +665,36 @@ impl crate::Session {
                 };
             self.media.remote_colour.insert(r.photo, (key, source.clone()), cost);
         }
-        if let Some(src) = &r.loaded
-            && self.catalog.photo(r.photo).is_some_and(|p| !p.embedded_lens.as_deref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Legacy))
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| self.media.source_identity(p) == key))
-            // Denoise becoming ready or switching model forgets decoded sources, but cannot stop
-            // every worker already reading the same RAW. Its original identity alone is not enough:
-            // do not let a late plain/old-product source repopulate the cache for the current product.
-            && src.denoised.as_ref().map(|t| t.product_key.as_str()) == self.media.denoise.spec(r.photo).map(|p| p.key.as_str())
-        {
-            if let Some(info) = &src.info {
-                self.learn_as_shot_wb(r.photo, info);
-            }
-            self.media.insert_source(r.photo, r.level, src.clone());
+        if let Some(info) = self.cache_source(r) {
+            self.learn_as_shot_wb(r.photo, info);
         }
+    }
+
+    /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
+    /// next ordinary render decodes the file again and its `accept` learns it.
+    pub fn cache_source_read_only(&mut self, r: &RenderResult) {
+        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        if !teaches {
+            self.cache_source(r);
+        }
+    }
+
+    /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
+    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
+    fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
+        let src = r.loaded.as_ref()?;
+        if !self.catalog.photo(r.photo).is_some_and(|p| !legacy_lens(p) && r.source_key.is_none_or(|key| self.media.source_identity(p) == key)) {
+            return None;
+        }
+        if let Some(twin) = &src.denoised {
+            self.denoise_note_product(&twin.product_key);
+        }
+        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
+            return None;
+        }
+        self.media.insert_source(r.photo, r.level, src.clone());
+        src.info.as_ref()
     }
 
     /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
@@ -626,17 +703,21 @@ impl crate::Session {
     /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
     /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
-        let Some(p) = self.catalog.photo(id) else { return };
-        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
-            return;
-        }
-        let read = (info.as_shot_temp, info.as_shot_tint);
-        if !(read.0.is_finite() && read.1.is_finite()) || p.as_shot_wb == Some(read) {
-            return;
-        }
+        let Some(read) = self.as_shot_wb_to_learn(id, info) else { return };
         if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(read) }) {
             log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
         }
+    }
+
+    /// The as-shot white balance [`Self::learn_as_shot_wb`] would record from `info`; `None` when the catalog
+    /// already has it or it doesn't apply.
+    fn as_shot_wb_to_learn(&self, id: PhotoId, info: &SourceInfo) -> Option<(f64, f64)> {
+        let p = self.catalog.photo(id)?;
+        if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
+            return None;
+        }
+        let read = (info.as_shot_temp, info.as_shot_tint);
+        (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
     }
 
     /// Synchronous render (CLI, MCP, tests).
@@ -720,7 +801,8 @@ impl crate::Session {
         let photo = self.catalog.photo(id);
         let header = photo.map(|p| source_info(p)).unwrap_or_default();
         let profile = photo.and_then(|p| self.media.camera_profile_of(p)).map(|(tag, _)| tag);
-        let mut info = self.media.source_facts(id, header, profile.as_deref());
+        let lens = photo.and_then(|p| super::cache::chosen_lens(p));
+        let mut info = self.media.source_facts(id, header, profile.as_deref(), lens.as_deref());
         if info.colour_source.is_none()
             && let Some((key, source)) = self.media.remote_colour.peek(&id)
             && self.catalog.photo(id).is_some_and(|p| self.media.source_identity(p) == *key)

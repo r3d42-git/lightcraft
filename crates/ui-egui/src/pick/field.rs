@@ -16,6 +16,8 @@ pub enum Field {
     BrowseFolder,
     /// The import review's Copy to / Move to Choose….
     ImportDestination,
+    /// A second verified copy of imported originals.
+    ImportBackup,
     /// The export dialog's watermark graphic.
     ExportWatermarkImage,
     /// The export dialog's folder.
@@ -54,6 +56,7 @@ impl Field {
         match self {
             Field::BrowseFolder => "field:browseFolder",
             Field::ImportDestination => "field:importDestination",
+            Field::ImportBackup => "field:importBackup",
             Field::ExportWatermarkImage => "field:exportWatermarkImage",
             Field::ExportFolder => "field:exportFolder",
             Field::AutoImportFolder => "field:autoImportFolder",
@@ -78,7 +81,9 @@ impl Field {
             Field::BrowseFolder => PickRequest::folder(tr("Browse Folder…")),
             #[cfg(not(target_arch = "wasm32"))]
             Field::SmartPreviewsFolder => PickRequest::folder(tr("Choose Folder…")),
-            Field::ImportDestination | Field::ExportFolder | Field::AutoImportFolder | Field::LightroomLocation => PickRequest::folder(tr("Choose…")),
+            Field::ImportDestination | Field::ImportBackup | Field::ExportFolder | Field::AutoImportFolder | Field::LightroomLocation => {
+                PickRequest::folder(tr("Choose…"))
+            }
             Field::ExportWatermarkImage | Field::SlidePlateImage => {
                 PickRequest::file(tr("Choose…"), tr("Photos"), lightcraft_engine::import::EXTENSIONS)
             }
@@ -123,7 +128,7 @@ impl Field {
     pub(super) fn is_open(&self, app: &LightcraftApp) -> bool {
         match self {
             Field::BrowseFolder => true,
-            Field::ImportDestination => matches!(app.ui.dialog, Some(Dialog::Import { .. })),
+            Field::ImportDestination | Field::ImportBackup => matches!(app.ui.dialog, Some(Dialog::Import { .. })),
             Field::ExportWatermarkImage | Field::ExportFolder => matches!(app.ui.dialog, Some(Dialog::Export { .. })),
             Field::LightroomLocation => matches!(app.ui.dialog, Some(Dialog::LightroomDestination { .. })),
             Field::AutoImportFolder
@@ -153,7 +158,7 @@ pub fn choose(app: &mut LightcraftApp, field: Field) -> Option<String> {
 
 /// [`choose`] for a field that takes every file chosen (the template imports).
 pub fn choose_all(app: &mut LightcraftApp, field: Field) -> Vec<String> {
-    let then = Then::Field { field: field.clone(), library: app.session.library_generation() };
+    let then = Then::Field { field: field.clone() };
     match super::start(app, field.id(), field.request(), then) {
         super::Started::Later => Vec::new(),
         super::Started::No => {
@@ -187,6 +192,11 @@ pub(super) fn apply(app: &mut LightcraftApp, ctx: &egui::Context, field: &Field,
             }
             Err(e) => app.toast(ctx, e),
         },
+        Field::ImportBackup => {
+            if let Some(Dialog::Import { opts }) = &mut app.ui.dialog {
+                opts.backup = path;
+            }
+        }
         Field::ImportDestination => {
             if let Some(Dialog::Import { opts }) = &mut app.ui.dialog {
                 opts.destination = path;

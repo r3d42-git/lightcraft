@@ -1,6 +1,41 @@
 #[cfg(not(target_arch = "wasm32"))]
-use super::ai_models::{ai_model_details, ai_model_label, ai_model_management};
-use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, register, slider, text_button};
+use super::ai_models::{ai_model_label, ai_model_management};
+use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button};
+
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _};
+
+/// Publish only the actual SDK response, never a speculative layout pass's target or edit.
+fn crop_checkbox(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
+    let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let before = *value;
+    let shown = Checkbox::new(Bind::bound(value)).id_salt(id).label(crate::i18n::tr(label).to_owned()).show(ui);
+    if measuring {
+        *value = before;
+        return false;
+    }
+    // As in lens_blur_apply, the SDK adds the label to this same owner after
+    // rendering the square. Publish its final real row, not the square-only rect.
+    let response = ui.ctx().read_response(shown.response.id).unwrap_or_else(|| shown.response.clone());
+    crate::widgets::register_response(id, response.rect, &response);
+    shown.value().is_some() && *value != before
+}
+
+/// `crop.straighten` to `angle`. With `from`, the crop a drag began with, every step of the drag is
+/// measured against it rather than against the previous step's shrunken crop (issue #1794).
+fn straighten(app: &mut LightcraftApp, angle: f64, from: Option<lightcraft_geom::CropGeometry>) -> Result<serde_json::Value, String> {
+    let r = match from {
+        Some(c) => {
+            app.run("crop.straighten", json!({"angle": angle, "from": {"rect": [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1], "angle": c.angle}}))
+        }
+        None => app.run("crop.straighten", json!({"angle": angle})),
+    };
+    // a turn the crop cannot make (it would shrink below the smallest crop) is refused: say so
+    if let Err(e) = &r {
+        app.ui.status.clone_from(e);
+    }
+    r
+}
 
 /// The aspect presets of the Crop panel: (menu label, `crop.aspect` value).
 const ASPECT_PRESETS: [(&str, &str); 10] = [
@@ -40,34 +75,144 @@ pub(super) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>) ->
     format!("{:.2} : 1", r.max(1.0 / r))
 }
 
+fn aspect_real(ui: &egui::Ui) -> bool {
+    !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// The custom fields keep their public locators; the SDK owners are stable for this photo.
+/// Return/Enter submits the pair; Tab/blur only edits the local menu draft.
+fn aspect_field(ui: &mut egui::Ui, owner: PhotoId, widget: &str, label: &str, value: &mut String) -> bool {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 24.0), egui::Sense::hover());
+    let out = craft::ui::text::TextField::new(crate::i18n::tr(label).to_owned(), Bind::bound(value))
+        .id_salt(("crop-custom-field", owner.0, widget))
+        .limit(None)
+        .submits()
+        .show_at(ui, rect);
+    if aspect_real(ui) {
+        crate::widgets::register_response(widget, out.response.rect, &out.response);
+        if out.escaped {
+            crate::widgets::take_escape(ui.ctx());
+        }
+    }
+    aspect_real(ui) && ui.is_enabled() && out.submitted
+}
+
 /// "Custom" row of the aspect menu: two number fields and an Apply button (`crop.aspect` `[w, h]`).
-fn custom_aspect(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let key = egui::Id::unique("crop-custom-aspect");
-    let (mut w, mut h): (String, String) = ui.data_mut(|d| d.get_temp(key)).unwrap_or_else(|| ("3".into(), "2".into()));
+/// The app-specific parser and limits are deliberately unchanged; typing never edits a photo.
+fn custom_aspect(ui: &mut egui::Ui, owner: PhotoId) -> Option<serde_json::Value> {
+    let key = egui::Id::unique(("crop-custom-aspect", owner.0));
+    let (mut w, mut h): (String, String) = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| ("3".into(), "2".into()));
     let mut apply = false;
     ui.horizontal(|ui| {
         ui.label(crate::i18n::tr("Custom"));
-        let a = ui.add(egui::TextEdit::singleline(&mut w).desired_width(34.0));
-        crate::widgets::screen_reader_name(ui.ctx(), a.id, crate::i18n::tr("Width"));
-        register(ui, "field:cropCustomW", a.rect);
+        apply |= aspect_field(ui, owner, "field:cropCustomW", "Width", &mut w);
         ui.label("×");
-        let b = ui.add(egui::TextEdit::singleline(&mut h).desired_width(34.0));
-        crate::widgets::screen_reader_name(ui.ctx(), b.id, crate::i18n::tr("Height"));
-        register(ui, "field:cropCustomH", b.rect);
-        let go = text_button(ui, "cropCustomApply", "Apply", false);
-        apply = go.clicked() || ((a.lost_focus() || b.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        apply |= aspect_field(ui, owner, "field:cropCustomH", "Height", &mut h);
+        let go = craft::ui::buttons::Button::new(crate::i18n::tr("Apply")).id_salt(("crop-custom-apply", owner.0)).show(ui);
+        if aspect_real(ui) {
+            crate::widgets::register_response("button:cropCustomApply", go.response.rect, &go.response);
+            apply |= go.clicked();
+        }
     });
+    if !aspect_real(ui) || !ui.is_enabled() {
+        return None;
+    }
+    ui.data_mut(|d| d.insert_temp(key, (w.clone(), h.clone())));
     if apply {
         // Accept `3`, `2.5` and `3,5`; anything else (zero, negative, text, huge) is ignored.
         let num = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0);
         if let (Some(x), Some(y)) = (num(&w), num(&h))
             && (1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&(x / y))
         {
-            let _ = app.run("crop.aspect", json!({"aspect": [x, y]}));
-            ui.close();
+            return Some(json!({"aspect": [x, y]}));
         }
     }
-    ui.data_mut(|d| d.insert_temp(key, (w, h)));
+    None
+}
+
+/// The actual preset/custom popup used by the Crop panel. All commands retain their active
+/// photo semantics; a menu belonging to an old/absent active photo cannot retarget another one.
+fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, original: Option<f64>) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::ShowContainer as _;
+    use craft::ui::contract::overlay::{Dismiss, Outside};
+    use craft::ui::controls::disclosure::DisclosureGlyph;
+    use craft::ui::menu::{Menu, MenuItem};
+    use craft::ui::popover::Popover;
+
+    let current = aspect_label(app.crop_tool_aspect(), original);
+    let enabled = app.session.active() == Some(owner);
+    let mut picked = None;
+    let face = Button::new(crate::i18n::tr("Aspect Ratio"))
+        .painted(crate::i18n::tr(&current).to_owned())
+        .trailing_icon(DisclosureGlyph::dropdown())
+        .id_salt(("crop-aspect", owner.0))
+        .enabled(enabled)
+        .show(ui);
+    if !aspect_real(ui) {
+        return;
+    }
+    crate::widgets::register_response("dropdown:cropAspect", face.response.rect, &face.response);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let slot = face.response.id.with("menu-open");
+    let mut open = ui
+        .data(|d| d.get_temp::<(u64, bool)>(slot))
+        .filter(|(last, _)| *last == pass || last.checked_add(1) == Some(pass))
+        .is_some_and(|(_, open)| open)
+        && enabled
+        && ui.is_enabled();
+    if enabled && ui.is_enabled() && face.clicked() {
+        open = !open;
+    }
+    // This popup includes a validating form, not just menu actions. Menu's default
+    // on-activate dismissal would close it even when Apply rejects invalid text.
+    // Keep preset roving in an inline Menu; only a successful app-level pick closes
+    // the form. The SDK's normal popup focus/escape/outside lifecycle stays in charge.
+    // Exit presence is paint-only. In particular, a retained text root must not
+    // receive typing or write the saved menu draft after the open binding closes.
+    let body_interactive = open;
+    Popover::new(crate::i18n::tr("Aspect Ratio"), Bind::bound(&mut open))
+        .id_salt(("crop-aspect-menu", owner.0))
+        .opened_by(&face.response)
+        .dismiss(Dismiss::new().outside(Outside::Absorb))
+        // Inline Menu supplies the roving group, but its host must supply the menu
+        // scope used by keyboard_in_menu and menu-level key routing.
+        .overlay(|overlay| overlay.focus(craft::ui::runtime::focus::FocusPolicy::MENU))
+        .show(ui, |ui, cx| {
+            if !body_interactive {
+                ui.disable();
+            }
+            Menu::inline(crate::i18n::tr("Aspect Ratio")).id_salt(("crop-aspect-presets", owner.0)).values().show(ui, |ui, _| {
+                for (label, value) in ASPECT_PRESETS {
+                    let item = MenuItem::new(crate::i18n::tr(label).replace('&', "&&"))
+                        .id_salt(("crop-aspect-preset", owner.0, value))
+                        .entry_checked(current == label)
+                        .keep_open(true)
+                        .show(ui);
+                    if aspect_real(ui) {
+                        crate::widgets::register_response(format!("button:cropAspect-{value}"), item.response.rect, &item.response);
+                        if ui.is_enabled() && item.ran {
+                            picked = Some(json!({"aspect": value}));
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            if let Some(custom) = custom_aspect(ui, owner) {
+                picked = Some(custom);
+            }
+            if picked.is_some() {
+                cx.request_close();
+            }
+        });
+    ui.data_mut(|d| d.insert_temp(slot, (pass, open)));
+    if ui.is_enabled()
+        && enabled
+        && app.session.active() == Some(owner)
+        && let Some(payload) = picked
+    {
+        let _ = app.run("crop.aspect", payload);
+    }
 }
 
 /// The Crop and Geometry panels for photo `id`: the aspect ratio and its lock, the angle, the
@@ -81,21 +226,11 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
             if d.orientation.swaps_axes() { h / w } else { w / h }
         });
-        ui.horizontal(|ui| {
+        // wrapped: the label, the ratio and Lock are wider than a narrow panel, and a row wider than the panel would
+        // widen the whole column (the sliders' values and the buttons below ran past its edge)
+        ui.horizontal_wrapped(|ui| {
             ui.label(crate::i18n::tr("Aspect Ratio"));
-            let cur = aspect_label(app.crop_tool_aspect(), original);
-            let t = Tokens::get(ui.ctx());
-            let r = crate::widgets::dropdown(ui, "cropAspect", crate::i18n::tr(&cur), t.font(12.5), t.text);
-
-            egui::Popup::menu(&r).show(|ui| {
-                for (label, a) in ASPECT_PRESETS {
-                    if ui.button(crate::i18n::tr(label)).clicked() {
-                        let _ = app.run("crop.aspect", json!({"aspect": a}));
-                    }
-                }
-                ui.separator();
-                custom_aspect(app, ui);
-            });
+            aspect_picker(app, ui, id, original);
             let locked = app.crop_tool_aspect().is_some();
             if text_button(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
                 let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
@@ -106,7 +241,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::tr("Size"));
                 let r = ui.label(egui::RichText::new(size).color(Tokens::get(ui.ctx()).text_dim));
-                register(ui, "cropSize", r.rect);
+                crate::widgets::register(ui, "cropSize", r.rect);
             });
         }
         ui.add_space(6.0);
@@ -137,47 +272,100 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let ang = lightcraft_develop::controls::find("crop.angle").copied();
     if let Some(spec) = ang {
         let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
-        crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
-        // an exact angle, typed (issue #534): a field of its own, besides the slider's value
+        // A slider drag re-enters `crop.straighten` on every step. Without the crop the drag began
+        // with, each step measures against the previous step's shrunken crop and it never grows
+        // back (issue #1794, the same gap the rotate handle closes with `Gesture::CropRotate`). A
+        // step that is not part of a drag (a key, a typed value, a reset) begins and stops in one
+        // go, so it measures against the crop as it stands, which is what it would do without one.
+        if out.drag_started {
+            app.ui.crop_angle_from = Some(d.crop.geometry);
+        }
+        let from = app.ui.crop_angle_from;
+        let (stopped, cancelled) = (out.drag_stopped, out.cancelled);
+        crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| straighten(app, v, from));
+        if stopped || cancelled {
+            app.ui.crop_angle_from = None;
+        }
+        // an exact angle, typed (issue #534): a framework number field of its own, besides the slider's value
         padded(ui, |ui| {
             ui.horizontal(|ui| {
+                use craft::behavior::{EditEvent, NumberCodec, Reader};
+                use craft::ui::text::NumberField;
                 ui.label(crate::i18n::tr("Angle"));
-                let mut angle = d.crop.geometry.angle;
-                let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let r = ui.add(
-                    egui::DragValue::new(&mut angle)
-                        .range(spec.min..=spec.max)
-                        .clamp_existing_to_range(false)
-                        .speed(0.05)
-                        .fixed_decimals(2)
-                        // as the readout writes it: "+2.50", and every zero "0.00"
-                        .custom_formatter(|v, _| crate::panels::detail::crop_angle_label(v).trim_end_matches('°').to_string())
-                        .suffix("°")
-                        // read as the Straighten value reads a typed one: "-3,25" too
-                        .custom_parser(|text| crate::widgets::typed_value(&spec, text.trim().trim_end_matches('°')))
-                        // a typed angle applies on Return (or leaving the field), not keystroke by
-                        // keystroke: no half-typed angles, one undo step
-                        .update_while_editing(false),
-                );
-                crate::widgets::register(ui, "cropAngleField", r.rect);
-                // a drag on the field is one undo step, like the slider's
-                if r.drag_started() {
-                    let _ = app.run("develop.beginInteraction", json!({"label": "Straighten"}));
+                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                let number_spec = spec;
+                let shown = NumberField::new(crate::i18n::tr("Angle").to_owned(), Bind::given(Some(d.crop.geometry.angle)).reset(Some(spec.default)))
+                    .id_salt(("cropAngleField", id))
+                    .range(spec.min..=spec.max)
+                    .step(spec.step)
+                    // a drag on the field moves 0.05° a point, as before
+                    .scrub_step(0.05)
+                    .commit_decimals(2)
+                    .fixed_decimals(2)
+                    .unit("°".to_owned())
+                    // read as the Straighten value reads a typed one: "-3,25" too
+                    .codec(
+                        NumberCodec::new(Reader::new(), 2)
+                            .fixed()
+                            // a turned angle carries its sign, as the readout writes it ("+2.50")
+                            .explicit_plus()
+                            .parse_with(move |text| crate::widgets::typed_value(&number_spec, text.trim().trim_end_matches('°'))),
+                    )
+                    .show(ui);
+                if real {
+                    crate::widgets::register_response("cropAngleField", shown.response.rect, &shown.response);
                 }
-                // egui reports a change while text is typed even when the value isn't updated yet:
-                // apply only a new angle
-                // Esc keeps the old angle, but egui applies the typed text on the frame after the
-                // one where Esc took the focus away: remember the Esc for that frame
-                let cancel = egui::Id::unique("cropAngleFieldEscaped");
-                let escaped = ui.data_mut(|m| m.remove_temp::<bool>(cancel)).unwrap_or(false);
-                if escape && r.lost_focus() {
-                    ui.data_mut(|m| m.insert_temp(cancel, true));
-                }
-                if r.changed() && !escaped && angle.is_finite() && angle != d.crop.geometry.angle {
-                    let _ = app.run("crop.straighten", json!({"angle": (angle.clamp(spec.min, spec.max) * 100.0).round() / 100.0}));
-                }
-                if r.drag_stopped() {
-                    let _ = app.run("develop.endInteraction", json!({}));
+                if real && ui.is_enabled() {
+                    const OWNER: &str = "cropAngleField";
+                    let angle = |value: f64| (value.clamp(spec.min, spec.max) * 100.0).round() / 100.0;
+                    // a scrub of the field (the pointer held) is live and one undo step; typing is not: a typed angle
+                    // applies on Return or on leaving the field, no half-typed angles (-3° on the way to -3.25°)
+                    let held = ui.input(|input| input.pointer.primary_down());
+                    for event in &shown.events {
+                        let owned = app.ui.dragging_control.as_deref() == Some(OWNER);
+                        match event {
+                            EditEvent::Begin { .. } if held => {
+                                if app.run("develop.beginInteraction", json!({"label": "Straighten"})).is_ok() {
+                                    app.ui.dragging_control = Some(OWNER.into());
+                                    // as the slider: measure the whole scrub against the drawn crop (issue #1794)
+                                    app.ui.crop_angle_from = Some(d.crop.geometry);
+                                }
+                            }
+                            EditEvent::Update { value: Some(v), .. } if v.is_finite() && owned => {
+                                let from = app.ui.crop_angle_from;
+                                let _ = straighten(app, angle(*v), from);
+                            }
+                            EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => {
+                                if let Some(v) = after.filter(|v| v.is_finite())
+                                    && (owned || angle(v) != d.crop.geometry.angle)
+                                {
+                                    // a scrub's last step is still a scrub's; a typed value is one shot, measured
+                                    // against the crop as it stands
+                                    let from = if owned { app.ui.crop_angle_from } else { None };
+                                    let _ = straighten(app, angle(v), from);
+                                }
+                                if owned {
+                                    let _ = app.run("develop.endInteraction", json!({}));
+                                    app.ui.dragging_control = None;
+                                    app.ui.crop_angle_from = None;
+                                }
+                            }
+                            // Esc keeps the old angle and gives the field up, as the old one did, doing nothing else: the
+                            // next Esc is the crop tool's
+                            EditEvent::Cancel { .. } => {
+                                if owned {
+                                    let _ = app.run("develop.cancelInteraction", json!({}));
+                                    app.ui.dragging_control = None;
+                                    app.ui.crop_angle_from = None;
+                                }
+                                crate::widgets::take_escape(ui.ctx());
+                                if let Some(rec) = craft::ui::runtime::focus::focused_rec(ui.ctx()).filter(|rec| rec.stop.id == shown.response.id) {
+                                    ui.ctx().memory_mut(|memory| memory.surrender_focus(rec.stop.root));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             });
         });
@@ -196,7 +384,14 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
     });
+    // Crop's composition overlay is a view preference, not a develop edit or a canvas action. Layout probes must
+    // neither publish speculative choices nor activate the retained Flip action.
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
     padded(ui, |ui| {
+        if !interactive {
+            ui.disable();
+        }
         use crate::state::CropOverlay as O;
         let overlays = [
             (O::Thirds, "Thirds", "thirds"),
@@ -207,13 +402,30 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             (O::Spiral, "Spiral", "spiral"),
             (O::None, "None", "none"),
         ];
-        if let Some(o) = crate::widgets::labeled_dropdown(ui, "cropOverlay", "Overlay", "", &overlays, app.ui.crop_overlay) {
+        // scoped to the photo: a menu opened (or a row held) for one photo never picks for another
+        let picked = ui
+            .push_id(("crop-overlay", id), |ui| crate::widgets::labeled_dropdown(ui, "cropOverlay", "Overlay", "", &overlays, app.ui.crop_overlay))
+            .inner;
+        if let Some(o) = picked
+            && interactive
+        {
             app.ui.crop_overlay = o;
         }
         if matches!(app.ui.crop_overlay, O::Triangle | O::Spiral)
             && text_button(ui, "cropOverlayOrient", crate::i18n::tr("Flip Overlay (⇧O)"), false).clicked()
+            && interactive
         {
             let _ = app.run("view.cropOverlayOrientation", json!({}));
+        }
+    });
+    padded(ui, |ui| {
+        ui.label(crate::i18n::tr("Style"));
+        // Lightroom: the frame stays put and the image pans / rotates under it; Photoshop: the box
+        // moves over a still image
+        let items: [(&str, &str); 2] = [("Rotate photo", "lightroom"), ("Rotate frame", "photoshop")];
+        let active = if app.ui.settings.crop_lightroom() { Some(0) } else { Some(1) };
+        if let Some(i) = crate::widgets::segmented(ui, "cropStyle", &items, active, items.len()) {
+            app.ui.settings.crop_interaction_style = items[i].1.to_string();
         }
     });
     divider(ui);
@@ -266,7 +478,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         ui.add_space(4.0);
         let mut c = d.geometry.constrain_crop;
-        if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
+        if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
             let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
         }
     });
@@ -281,14 +493,17 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// lets spots be selected and moved without painting new ones, Find Dust Spots, the brush settings
 /// (which edit the selected spot too) and the Tool Overlay choice.
 pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    let d = app.session.develop_of(id).unwrap_or_default();
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
+    let gesture_key = egui::Id::unique("remove-brush-interaction-owner");
+    if !interactive {
+        ui.disable();
+    }
     header(ui, "Remove");
     let key = egui::Id::unique("ai-remove-brush-mode");
     let mut ai_mode = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(true);
     padded(ui, |ui| {
-        let response = ui.checkbox(&mut ai_mode, crate::i18n::tr("AI removal"));
-        crate::widgets::register(ui, "aiRemoveBrushMode", response.rect);
-        if response.changed() {
+        if crop_checkbox(ui, "aiRemoveBrushMode", "AI removal", &mut ai_mode) && interactive {
             ui.data_mut(|data| data.insert_temp(key, ai_mode));
             app.gesture = None;
             if ai_mode {
@@ -296,35 +511,67 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             let _ = app.run("aiRemove.clearSelection", json!({}));
         }
-        if ai_mode {
-            ui.add_space(6.0);
-            let mode_key = egui::Id::unique("ai-remove-selection-mode");
-            let mut mode = ui.data(|data| data.get_temp::<u8>(mode_key)).unwrap_or(0);
-            ui.horizontal_wrapped(|ui| {
-                for (value, widget, label) in
-                    [(0, "aiRemoveObjectMode", "Object"), (1, "aiRemovePaintMode", "Brush"), (2, "aiRemoveSubtractMode", "Subtract")]
-                {
-                    if text_button(ui, widget, crate::i18n::tr(label), mode == value).clicked() {
-                        mode = value;
-                        app.gesture = None;
-                        ui.data_mut(|data| data.insert_temp(mode_key, mode));
-                    }
-                }
-            });
-            ui.label(
-                egui::RichText::new(crate::i18n::tr(match mode {
-                    0 => "Click to select or refine. Shift-click adds an object. Option-click excludes.",
-                    2 => "Paint over parts of the selection to erase them.",
-                    _ => "Paint to select. Drag with Shift to add a stroke or with Option to erase.",
-                }))
-                .size(12.0)
-                .color(Tokens::get(ui.ctx()).text_dim),
-            );
-        }
-        ui.add_space(4.0);
     });
-    if !ai_mode {
+    // Commands use the selected spot. Do not let an old captured gesture become a
+    // live edit of a new photo/spot, or leave its engine interaction open on disable.
+    if real
+        && let Some((photo, spot, control)) = ui.data(|d| d.get_temp::<(PhotoId, usize, String)>(gesture_key))
+        && (!interactive || ai_mode || photo != id || app.session.active_spot != Some(spot))
+    {
+        if app.ui.dragging_control.as_deref() == Some(control.as_str()) {
+            let _ = app.run("develop.cancelInteraction", json!({}));
+            app.ui.dragging_control = None;
+        }
+        ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+    }
+    let d = app.session.develop_of(id).unwrap_or_default();
+    if ai_mode {
+        ai_remove_controls(app, ui, id, interactive);
+    } else {
+        classic_remove(app, ui, id, interactive, &d, gesture_key);
+    }
+    padded(ui, |ui| {
+        ui.label(egui::RichText::new(crate::i18n::tr("Hold Space: drag to pan, scroll to zoom.")).size(12.0).color(Tokens::get(ui.ctx()).text_dim));
+    });
+    if !d.ai_edits.is_empty() {
+        divider(ui);
         padded(ui, |ui| {
+            let t = Tokens::get(ui.ctx());
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Saved retouches")).font(t.semibold(13.0)).color(t.text_label));
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for (i, edit) in d.ai_edits.iter().enumerate() {
+                if d.ai_edits[..i].iter().any(|earlier| earlier.removal_id() == edit.removal_id()) {
+                    continue;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(32.0);
+                    let mut enabled = edit.enabled;
+                    if crop_checkbox(ui, &format!("aiRemovePatch:{}", edit.id), &crate::i18n::tr_format!("AI patch {}", edit.id), &mut enabled) {
+                        let _ = app.run("aiRemove.update", json!({"id":edit.id,"enabled":enabled}));
+                    }
+                    if text_button(ui, &format!("aiRemoveDelete:{}", edit.id), crate::i18n::tr("Delete"), false).clicked() {
+                        let _ = app.run("aiRemove.update", json!({"id":edit.id,"delete":true}));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+        });
+    }
+}
+
+fn classic_remove(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    id: PhotoId,
+    interactive: bool,
+    d: &lightcraft_develop::DevelopSettings,
+    gesture_key: egui::Id,
+) {
+    let selected = app.session.active_spot.filter(|index| d.spots.get(*index).is_some());
+    padded(ui, |ui| {
+        ui.push_id(("remove-header", id), |ui| {
             // None, the first item, is what shows while no brush is chosen: the photo then takes no new
             // spots (`retouch.rs`), and existing ones can still be selected and moved
             let modes = [
@@ -335,7 +582,9 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 ("clone", "Clone", "clone"),
             ];
             let current = modes.iter().find(|(tool, _, _)| app.ui.tool == *tool).map_or("", |m| m.0);
-            if let Some(tool) = crate::widgets::labeled_dropdown(ui, "removeMode", "Mode", "", &modes, current) {
+            if let Some(tool) = crate::widgets::labeled_dropdown(ui, "removeMode", "Mode", "", &modes, current)
+                && interactive
+            {
                 app.ui.tool = tool.into();
             }
             ui.add_space(8.0);
@@ -344,6 +593,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
+                && interactive
             {
                 match app.run("spot.findDust", json!({})) {
                     Ok(r) => {
@@ -365,11 +615,13 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim),
             );
         });
-    }
-    // brush settings; with a spot selected they edit that spot too
-    let sel = if ai_mode { None } else { app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone()))) };
+    });
+    // Brush settings; with a spot selected they edit exactly that spot too.
+    let sel = selected.and_then(|index| d.spots.get(index).map(|spot| (index, spot.clone())));
     if let Some((i, sp)) = &sel {
-        (app.ui.remove_size, app.ui.remove_feather, app.ui.remove_opacity) = (sp.size as f32, sp.feather as f32, sp.opacity as f32);
+        if interactive {
+            (app.ui.remove_size, app.ui.remove_feather, app.ui.remove_opacity) = (sp.size as f32, sp.feather as f32, sp.opacity as f32);
+        }
         divider(ui);
         let mode = match sp.mode {
             lightcraft_develop::SpotMode::Heal => "Heal",
@@ -390,11 +642,196 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         decimals: 0,
         track: lightcraft_develop::Track::Plain,
     };
-    if ai_mode && let Some(margin) = app.session.ai_remove.object_selection.as_ref().filter(|s| s.has_object_mask()).map(|s| s.margin) {
+    // Local model mapping only: the SDK owns editing/gestures and the existing
+    // apply_slider_out adapter owns engine begin/update/end and Undo grouping.
+    let field = |ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, value: f64, enabled: bool| {
+        // a draft or gesture belongs to the photo and spot it began on
+        let out = crate::widgets::slider_salted(ui, spec, value, interactive && enabled, None, egui::Id::unique(("remove-field", id, selected)));
+        (out, out.cancelled)
+    };
+    let sliders = [
+        (plain("ui.removeSize", "Size", 1.0, 250.0, 20.0), "size", sel.as_ref().map_or(app.ui.remove_size as f64, |(_, sp)| sp.size) * 1000.0),
+        (plain("ui.removeFeather", "Feather", 0.0, 100.0, 50.0), "feather", sel.as_ref().map_or(app.ui.remove_feather as f64, |(_, sp)| sp.feather)),
+        (plain("ui.removeOpacity", "Opacity", 0.0, 100.0, 100.0), "opacity", sel.as_ref().map_or(app.ui.remove_opacity as f64, |(_, sp)| sp.opacity)),
+    ];
+    for (spec, key, v) in sliders {
+        let (out, cancelled) = field(ui, &spec, v, true);
+        let scale = if key == "size" { 1000.0 } else { 1.0 };
+        if interactive && let Some(v) = out.value {
+            match key {
+                "size" => app.ui.remove_size = (v / scale) as f32,
+                "feather" => app.ui.remove_feather = v as f32,
+                _ => app.ui.remove_opacity = v as f32,
+            }
+        }
+        if cancelled {
+            if ui
+                .data(|d| d.get_temp::<(PhotoId, usize, String)>(gesture_key))
+                .is_some_and(|(photo, spot, control)| photo == id && Some(spot) == selected && control == spec.id)
+            {
+                if app.ui.dragging_control.as_deref() == Some(spec.id) {
+                    let _ = app.run("develop.cancelInteraction", json!({}));
+                    app.ui.dragging_control = None;
+                }
+                ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+            }
+        } else if interactive && let Some(index) = selected {
+            if out.drag_started {
+                ui.data_mut(|d| d.insert_temp(gesture_key, (id, index, spec.id.to_owned())));
+            }
+            crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
+            if out.drag_stopped {
+                ui.data_mut(|d| d.remove::<(PhotoId, usize, String)>(gesture_key));
+            }
+        }
+    }
+    if sel.is_some() {
+        padded(ui, |ui| {
+            ui.push_id(("remove-selected-actions", id, selected), |ui| {
+                ui.horizontal(|ui| {
+                    if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() && interactive {
+                        let _ = app.run("spot.refreshSource", json!({}));
+                    }
+                    if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() && interactive {
+                        let _ = app.run("spot.delete", json!({}));
+                    }
+                });
+            });
+        });
+    }
+    padded(ui, |ui| {
+        let mut v = app.ui.visualize_spots;
+        if crop_checkbox(ui, "check:remove.visualizeSpots", "Visualize Spots (A)", &mut v) && interactive {
+            app.ui.visualize_spots = v;
+        }
+    });
+    let spec = plain("ui.spotsThreshold", "Threshold", 0.0, 100.0, 50.0);
+    let (out, _) = field(ui, &spec, app.ui.spots_threshold as f64, app.ui.visualize_spots);
+    if interactive
+        && app.ui.visualize_spots
+        && let Some(v) = out.value
+    {
+        app.ui.spots_threshold = v as f32;
+    }
+    padded(ui, |ui| {
+        tool_overlay_options(app, ui);
+        ui.add_space(4.0);
+        ui.push_id(("remove-clear", id), |ui| {
+            if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
+                // Preserve the original reverse indexed commands and their Undo steps.
+                for i in (0..d.spots.len()).rev() {
+                    let _ = app.run("spot.delete", json!({"index": i}));
+                }
+            }
+        });
+    });
+}
+
+/// A Craft value menu with a full-width face. Runtime choices retain their existing automation IDs.
+pub(super) fn ai_picker<'a>(
+    ui: &mut egui::Ui,
+    widget: &str,
+    label: &str,
+    selected: &str,
+    shown: &str,
+    choices: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    row_prefix: Option<&str>,
+) -> Option<String> {
+    use craft::ui::contract::ShowContainer as _;
+    use craft::ui::contract::overlay::{Trigger, opened_from};
+    use craft::ui::menu::{Menu, MenuItem};
+    let label = crate::i18n::tr(label);
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width().max(1.0), 24.0));
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return None;
+    }
+    let response = crate::widgets::menu_field(ui, rect, widget, label, shown).on_hover_text(shown);
+    crate::widgets::register_response(widget, rect, &response);
+    let mut chosen = None;
+    let mut rows = Vec::new();
+    Menu::new(label.to_owned()).id_salt(widget).values().opened_by(&response, Trigger::Click).show(ui, |ui, _| {
+        for (id, name) in choices.clone() {
+            let mut row = MenuItem::new(name.replace('&', "&&")).id_salt((widget, id)).entry_checked(id == selected);
+            if id == selected {
+                row = row.default_stop();
+            }
+            let out = row.show(ui);
+            if let Some(prefix) = row_prefix
+                && !ui.is_sizing_pass()
+                && !craft::ui::runtime::measure::active(ui.ctx())
+            {
+                rows.push((format!("{prefix}{id}"), out.response.clone()));
+            }
+            if out.ran && id != selected {
+                chosen = Some(id.to_owned());
+            }
+        }
+    });
+    let open = opened_from(ui.ctx(), response.id);
+    if open {
+        for (key, row) in rows {
+            crate::widgets::register_response(key, row.rect, &row);
+        }
+    }
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::ComboBox);
+        node.set_label(label);
+        node.set_value(shown);
+        node.set_expanded(open);
+    });
+    chosen.filter(|_| ui.is_enabled())
+}
+
+fn ai_remove_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interactive: bool) {
+    let mode_key = egui::Id::unique("ai-remove-selection-mode");
+    let mut mode = ui.data(|data| data.get_temp::<u8>(mode_key)).unwrap_or(0);
+    padded(ui, |ui| {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (value, widget, label) in
+                [(0, "aiRemoveObjectMode", "Object"), (1, "aiRemovePaintMode", "Brush"), (2, "aiRemoveSubtractMode", "Subtract")]
+            {
+                if text_button(ui, widget, crate::i18n::tr(label), mode == value).clicked() {
+                    mode = value;
+                    app.gesture = None;
+                    ui.data_mut(|data| data.insert_temp(mode_key, mode));
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(crate::i18n::tr(match mode {
+                0 => "Click to select or refine. Shift-click adds an object. Option-click excludes.",
+                2 => "Paint over parts of the selection to erase them.",
+                _ => "Paint to select. Drag with Shift to add a stroke or with Option to erase.",
+            }))
+            .size(12.0)
+            .color(Tokens::get(ui.ctx()).text_dim),
+        );
+    });
+    let plain = |id: &'static str, label: &'static str, min: f64, max: f64, default: f64| lightcraft_develop::ControlSpec {
+        id,
+        label,
+        section: lightcraft_develop::Section::Detail,
+        min,
+        max,
+        default,
+        step: 1.0,
+        decimals: 0,
+        track: lightcraft_develop::Track::Plain,
+    };
+    if let Some(margin) = app.session.ai_remove.object_selection.as_ref().filter(|s| s.has_object_mask()).map(|s| s.margin) {
         let editable = !app.session.ai_remove.selecting && !app.session.ai_remove.busy();
         ui.add_enabled_ui(editable, |ui| {
-            let out = slider(ui, &plain("ui.objectMargin", "Selection margin", 0.0, 20.0, 3.0), margin * 1000.0, true, None);
-            if let Some(value) = out.value
+            let out = crate::widgets::slider_salted(
+                ui,
+                &plain("ui.objectMargin", "Selection margin", 0.0, 20.0, 3.0),
+                margin * 1000.0,
+                interactive,
+                None,
+                egui::Id::unique(("ai-margin", id)),
+            );
+            if interactive
+                && let Some(value) = out.value
                 && let Err(e) = app.run("aiRemove.objectMargin", json!({"size": value / 1000.0}))
             {
                 app.toast(ui.ctx(), e);
@@ -408,224 +845,179 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             );
         });
     }
-    let object_mode = ai_mode && ui.data(|data| data.get_temp::<u8>(egui::Id::unique("ai-remove-selection-mode"))).unwrap_or(0) == 0;
-    let sliders = [
-        (plain("ui.removeSize", "Size", 1.0, 250.0, 20.0), "size", (app.ui.remove_size * 1000.0) as f64),
-        (plain("ui.removeFeather", "Feather", 0.0, 100.0, 50.0), "feather", app.ui.remove_feather as f64),
-        (plain("ui.removeOpacity", "Opacity", 0.0, 100.0, 100.0), "opacity", app.ui.remove_opacity as f64),
-    ];
-    for (spec, key, v) in sliders {
-        if ai_mode && (key != "size" || object_mode) {
-            continue;
-        }
-        let out = slider(ui, &spec, v, true, None);
-        let scale = if key == "size" { 1000.0 } else { 1.0 };
-        if let Some(v) = out.value {
-            match key {
-                "size" => app.ui.remove_size = (v / scale) as f32,
-                "feather" => app.ui.remove_feather = v as f32,
-                _ => app.ui.remove_opacity = v as f32,
-            }
-        }
-        if ai_mode
-            && out.value.is_some()
-            && let Some(mut selection) = app.session.ai_remove.selection.clone()
-        {
-            selection.size = f64::from(app.ui.remove_size);
-            selection.feather = f64::from(app.ui.remove_feather);
-            selection.opacity = f64::from(app.ui.remove_opacity);
-            let points: Vec<[f64; 2]> = selection.points.iter().map(|p| [p.x, p.y]).collect();
-            let _ =
-                app.run("aiRemove.select", json!({"points":points,"size":selection.size,"feather":selection.feather,"opacity":selection.opacity}));
-        }
-        if sel.is_some() {
-            crate::panels::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({key: v / scale})));
-        }
-    }
-    padded(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Hold Space: drag to pan, scroll to zoom.")).size(12.0).color(Tokens::get(ui.ctx()).text_dim));
-    });
-    if sel.is_some() {
-        padded(ui, |ui| {
-            ui.horizontal(|ui| {
-                if text_button(ui, "spotRefresh", crate::i18n::tr("Refresh Source (/)"), false).clicked() {
-                    let _ = app.run("spot.refreshSource", json!({}));
-                }
-                if text_button(ui, "spotDelete", crate::i18n::tr("Delete (⌫)"), false).clicked() {
-                    let _ = app.run("spot.delete", json!({}));
-                }
-            });
-        });
-    }
-    // Model selection and AI job controls belong to the AI brush, not classic spot tools.
-    if ai_mode {
-        divider(ui);
-        padded(ui, |ui| {
-            let t = Tokens::get(ui.ctx());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.add_space(6.0);
-            let busy = app.session.ai_remove.busy();
-            let selecting = app.session.ai_remove.selecting;
-            let selected =
-                app.session.ai_remove.selection.is_some() || app.session.ai_remove.object_selection.as_ref().is_some_and(|s| s.seg.is_some());
-            let use_cloud = !cfg!(target_arch = "wasm32") && app.session.ai_remove.use_cloud;
-            ui.label(egui::RichText::new(crate::i18n::tr("Processing")).font(t.semibold(13.0)).color(t.text_label));
-            let provider = ui
-                .add_enabled_ui(!busy && !selecting, |ui| {
-                    crate::widgets::combo_box("ai-remove-provider")
-                        .width(ui.available_width())
-                        .selected_text(crate::i18n::tr(if use_cloud { "ChatGPT via Codex" } else { "Local on this Mac" }))
-                        .show_ui(ui, |ui| {
-                            for (cloud, label) in [(false, "Local on this Mac"), (true, "ChatGPT via Codex")] {
-                                if ui
-                                    .add_enabled(
-                                        !cloud || !cfg!(target_arch = "wasm32"),
-                                        egui::Button::selectable(use_cloud == cloud, crate::i18n::tr(label)),
-                                    )
-                                    .clicked()
-                                    && let Err(e) = app.run("aiRemove.provider", json!({"provider":if cloud { "chatgpt" } else { "local" }}))
-                                {
-                                    app.toast(ui.ctx(), e);
-                                }
-                            }
-                        })
-                })
-                .inner;
-            crate::widgets::name_combo(&provider.response, crate::i18n::tr("Processing"));
-            crate::widgets::register(ui, "aiRemoveProvider", provider.response.rect);
-            let use_cloud = !cfg!(target_arch = "wasm32") && app.session.ai_remove.use_cloud;
-            if use_cloud {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr(
-                        "Sends the image region and mask to OpenAI. Uses your ChatGPT plan through Codex; ChatGPT login required, no API key.",
-                    ))
-                    .size(12.0)
-                    .color(t.text_dim),
+
+    if mode != 0 {
+        let size = f64::from(app.ui.remove_size) * 1000.0;
+        let spec = plain("ui.removeSize", "Size", 1.0, 250.0, 20.0);
+        let out = crate::widgets::slider_salted(ui, &spec, size, interactive, None, egui::Id::unique(("ai-brush", id)));
+        if interactive && let Some(value) = out.value {
+            app.ui.remove_size = (value / 1000.0) as f32;
+            if let Some(selection) = &app.session.ai_remove.selection {
+                let points: Vec<_> = selection.points.iter().map(|p| [p.x, p.y]).collect();
+                let _ = app.run(
+                    "aiRemove.select",
+                    json!({"points":points, "size":app.ui.remove_size, "feather":selection.feather, "opacity":selection.opacity}),
                 );
             }
-            if !cfg!(target_arch = "wasm32") {
-                let mut match_lighting = app.session.ai_remove.match_lighting.unwrap_or(true);
-                let response = ui
-                    .add_enabled(!busy && !selecting, egui::Checkbox::new(&mut match_lighting, crate::i18n::tr("Match brightness to surroundings")));
-                crate::widgets::register(ui, "aiRemoveMatchLighting", response.rect);
-                if response.changed()
-                    && let Err(e) = app.run("aiRemove.matchLighting", json!({"enabled":match_lighting}))
+        }
+    }
+    divider(ui);
+    padded(ui, |ui| {
+        let t = Tokens::get(ui.ctx());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(6.0);
+        let busy = app.session.ai_remove.busy();
+        let selecting = app.session.ai_remove.selecting;
+        let selected = app.session.ai_remove.selection.is_some() || app.session.ai_remove.object_selection.as_ref().is_some_and(|s| s.seg.is_some());
+        let use_cloud = !cfg!(target_arch = "wasm32") && app.session.ai_remove.use_cloud;
+        ui.label(egui::RichText::new(crate::i18n::tr("Processing")).font(t.semibold(13.0)).color(t.text_label));
+        let providers = [("local", crate::i18n::tr("Local on this Mac")), ("chatgpt", crate::i18n::tr("ChatGPT via Codex"))];
+        let provider_id = if use_cloud { "chatgpt" } else { "local" };
+        let options = providers.iter().filter(|(id, _)| *id == "local" || !cfg!(target_arch = "wasm32")).map(|(id, name)| (*id, *name));
+        if let Some(id) = ui
+            .add_enabled_ui(!busy && !selecting, |ui| {
+                ai_picker(
+                    ui,
+                    "aiRemoveProvider",
+                    "Processing",
+                    provider_id,
+                    crate::i18n::tr(if use_cloud { "ChatGPT via Codex" } else { "Local on this Mac" }),
+                    options,
+                    None,
+                )
+            })
+            .inner
+            && let Err(e) = app.run("aiRemove.provider", json!({"provider":id}))
+        {
+            app.toast(ui.ctx(), e);
+        }
+        let use_cloud = !cfg!(target_arch = "wasm32") && app.session.ai_remove.use_cloud;
+        if use_cloud {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(
+                    "Sends the image region and mask to OpenAI. Uses your ChatGPT plan through Codex; ChatGPT login required, no API key.",
+                ))
+                .size(12.0)
+                .color(t.text_dim),
+            );
+        }
+        if !cfg!(target_arch = "wasm32") {
+            let mut match_lighting = app.session.ai_remove.match_lighting.unwrap_or(true);
+            let changed = ui
+                .add_enabled_ui(!busy && !selecting, |ui| {
+                    crop_checkbox(ui, "aiRemoveMatchLighting", "Match brightness to surroundings", &mut match_lighting)
+                })
+                .inner;
+            if changed && let Err(e) = app.run("aiRemove.matchLighting", json!({"enabled":match_lighting})) {
+                app.toast(ui.ctx(), e);
+            }
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("May look unsuitable at lighting or material boundaries. Turn off if needed."))
+                    .size(12.0)
+                    .color(t.text_dim),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        let (model_id, supports_effects, supports_reconstruction) = (String::new(), false, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (model_id, supports_effects, supports_reconstruction) = {
+            let status = if interactive {
+                app.session.execute("aiModels.status", &json!({})).unwrap_or_default()
+            } else {
+                json!({"store":app.session.ai_models.snapshot})
+            };
+            let store = &status["store"];
+            let models = store["models"].as_array().cloned().unwrap_or_default();
+            let selected = store["defaults"]["selected_model_id"].as_str().unwrap_or_default();
+            let model_id = selected.to_owned();
+            let label = models
+                .iter()
+                .find(|m| m["id"] == selected)
+                .map(ai_model_label)
+                .unwrap_or_else(|| crate::i18n::tr("No installed AI model").to_owned());
+            if !use_cloud {
+                ui.label(egui::RichText::new(crate::i18n::tr("AI model")).font(t.semibold(13.0)).color(t.text_label));
+                let options: Vec<_> = models.iter().filter_map(|m| Some((m["id"].as_str()?, ai_model_label(m)))).collect();
+                if let Some(id) = ui
+                    .add_enabled_ui(!busy && status["running"] != true && !options.is_empty(), |ui| {
+                        ai_picker(ui, "aiRemoveModel", "AI model", selected, &label, options.iter().map(|(id, name)| (*id, name.as_str())), None)
+                    })
+                    .inner
+                    && let Err(e) = app.run("aiModels.setDefault", json!({"id":id}))
                 {
                     app.toast(ui.ctx(), e);
                 }
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr("May look unsuitable at lighting or material boundaries. Turn off if needed."))
-                        .size(12.0)
-                        .color(t.text_dim),
-                );
+                // Store diagnostics can include long paths and arrive between pointer frames.
+                // Keep them in the management window so controls below this row stay in place.
+                ai_model_management(app, ui, &status);
             }
-            #[cfg(target_arch = "wasm32")]
-            let (model_id, supports_effects, supports_reconstruction) = (String::new(), false, false);
-            #[cfg(not(target_arch = "wasm32"))]
-            let (model_id, supports_effects, supports_reconstruction) = {
-                let status = app.session.execute("aiModels.status", &json!({})).unwrap_or_default();
-                let store = &status["store"];
-                let models = store["models"].as_array().cloned().unwrap_or_default();
-                let selected = store["defaults"]["selected_model_id"].as_str().unwrap_or_default();
-                let model_id = selected.to_owned();
-                let label = models
-                    .iter()
-                    .find(|m| m["id"] == selected)
-                    .map(ai_model_label)
-                    .unwrap_or_else(|| crate::i18n::tr("No installed AI model").to_owned());
-                if !use_cloud {
-                    ui.label(egui::RichText::new(crate::i18n::tr("AI model")).font(t.semibold(13.0)).color(t.text_label));
-                    let response = crate::widgets::combo_box("ai-remove-model").width(ui.available_width()).selected_text(label).show_ui(ui, |ui| {
-                        for model in &models {
-                            if let Some(id) = model["id"].as_str() {
-                                let label = ai_model_label(model);
-                                if ui
-                                    .add_enabled(!busy && status["running"] != true, egui::Button::selectable(id == selected, label))
-                                    .on_hover_text(ai_model_details(model))
-                                    .clicked()
-                                {
-                                    let _ = app.run("aiModels.setDefault", json!({"id":id}));
-                                }
-                            }
-                        }
-                    });
-                    if let Some(model) = models.iter().find(|m| m["id"] == selected) {
-                        response.response.clone().on_hover_text(ai_model_details(model));
-                    }
-                    crate::widgets::name_combo(&response.response, crate::i18n::tr("AI model"));
-                    crate::widgets::register(ui, "aiRemoveModel", response.response.rect);
-                    // Store diagnostics can include long paths and arrive between pointer frames.
-                    // Keep them in the management window so controls below this row stay in place.
-                    ai_model_management(app, ui, &status);
-                }
-                if status["running"] == true {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                }
-                let supports_effects = if use_cloud {
-                    models.iter().any(|m| m["id"] == lightcraft_engine::ai_models::EFFECTS_MODEL_ID && m["supports_effects"] == true)
-                } else {
-                    models.iter().find(|m| m["id"] == selected).is_some_and(|m| m["supports_effects"] == true)
-                };
-                let supports_reconstruction = models.iter().find(|m| m["id"] == selected).is_some_and(|m| m["supports_reconstruction"] == true);
-                (model_id, supports_effects, supports_reconstruction)
+            if status["running"] == true {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            let supports_effects = if use_cloud {
+                models.iter().any(|m| m["id"] == lightcraft_engine::ai_models::EFFECTS_MODEL_ID && m["supports_effects"] == true)
+            } else {
+                models.iter().find(|m| m["id"] == selected).is_some_and(|m| m["supports_effects"] == true)
             };
-            let mut include_effects = app.session.ai_remove.include_effects.unwrap_or(true) && supports_effects;
-            let response = ui.add_enabled(
-                !busy && !selecting && supports_effects,
-                egui::Checkbox::new(&mut include_effects, crate::i18n::tr("Include shadows and reflections")),
+            let supports_reconstruction = models.iter().find(|m| m["id"] == selected).is_some_and(|m| m["supports_reconstruction"] == true);
+            (model_id, supports_effects, supports_reconstruction)
+        };
+        let mut include_effects = app.session.ai_remove.include_effects.unwrap_or(true) && supports_effects;
+        let changed = ui
+            .add_enabled_ui(!busy && !selecting && supports_effects, |ui| {
+                crop_checkbox(ui, "aiRemoveEffects", "Include shadows and reflections", &mut include_effects)
+            })
+            .inner;
+        if changed {
+            let _ = app.run("aiRemove.effects", json!({"enabled":include_effects}));
+        }
+        if !supports_effects {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Shadows and reflections require a supported native ObjectClear runtime."))
+                    .size(12.0)
+                    .color(t.text_dim),
             );
-            crate::widgets::register(ui, "aiRemoveEffects", response.rect);
-            if response.changed() {
-                let _ = app.run("aiRemove.effects", json!({"enabled":include_effects}));
+        }
+        if use_cloud && supports_effects {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(
+                    "Detects shadows and reflections locally with ObjectClear; ChatGPT reconstructs the selected region.",
+                ))
+                .size(12.0)
+                .color(t.text_dim),
+            );
+        }
+        if use_cloud && !supports_effects {
+            ui.label(egui::RichText::new(crate::i18n::tr("Object removal is available without a local model.")).size(12.0).color(t.text_dim));
+        }
+        if !use_cloud {
+            let mut reconstruct = app.session.ai_remove.reconstruction_enabled(None) && supports_reconstruction && include_effects;
+            let changed = ui
+                .add_enabled_ui(!busy && !selecting && supports_reconstruction && include_effects, |ui| {
+                    crop_checkbox(ui, "aiRemoveReconstruction", "Detailed background reconstruction", &mut reconstruct)
+                })
+                .inner;
+            if changed {
+                let _ = app.run("aiRemove.reconstruction", json!({"mode":if reconstruct { "objectclear-rorem" } else { "selected" }}));
             }
-            if !supports_effects {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr("Shadows and reflections require a supported native ObjectClear runtime."))
-                        .size(12.0)
-                        .color(t.text_dim),
-                );
-            }
-            if use_cloud && supports_effects {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr(
-                        "Detects shadows and reflections locally with ObjectClear; ChatGPT reconstructs the selected region.",
-                    ))
-                    .size(12.0)
-                    .color(t.text_dim),
-                );
-            }
-            if use_cloud && !supports_effects {
-                ui.label(egui::RichText::new(crate::i18n::tr("Object removal is available without a local model.")).size(12.0).color(t.text_dim));
-            }
-            if !use_cloud {
-                let mut reconstruct = app.session.ai_remove.reconstruction_enabled(None) && supports_reconstruction && include_effects;
-                let response = ui.add_enabled(
-                    !busy && !selecting && supports_reconstruction && include_effects,
-                    egui::Checkbox::new(&mut reconstruct, crate::i18n::tr("Detailed background reconstruction")),
-                );
-                let response = response.on_hover_text(crate::i18n::tr("Two local stages with ObjectClear and RORem; takes longer."));
-                crate::widgets::register(ui, "aiRemoveReconstruction", response.rect);
-                if response.changed() {
-                    let _ = app.run("aiRemove.reconstruction", json!({"mode":if reconstruct { "objectclear-rorem" } else { "selected" }}));
-                }
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr(if supports_reconstruction && include_effects {
-                        "Reconstructs background texture and transitions; takes longer."
-                    } else {
-                        "Detailed reconstruction needs both local models and enabled shadow and reflection removal."
-                    }))
-                    .size(12.0)
-                    .color(t.text_dim),
-                );
-            }
-            ui.add_space(8.0);
-            if ui
-                .add_enabled_ui((selected || sel.is_some()) && !busy && !selecting && (use_cloud || !model_id.is_empty()), |ui| {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(if supports_reconstruction && include_effects {
+                    "Reconstructs background texture and transitions; takes longer."
+                } else {
+                    "Detailed reconstruction needs both local models and enabled shadow and reflection removal."
+                }))
+                .size(12.0)
+                .color(t.text_dim),
+            );
+        }
+        ui.add_space(8.0);
+        if ui
+                .add_enabled_ui(selected && !busy && !selecting && (use_cloud || !model_id.is_empty()), |ui| {
                     let response = ui.add_sized(
                         [ui.available_width(), 34.0],
                         egui::Button::new(crate::i18n::tr(if use_cloud { "Remove with ChatGPT" } else { "Remove selected area" })),
                     );
-                    crate::widgets::register(ui, "aiRemoveStart", response.rect);
+                    crate::widgets::register_response("aiRemoveStart", response.rect, &response);
                     response
                 })
                 .inner
@@ -641,132 +1033,245 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             {
                 app.toast(ui.ctx(), e);
             }
-            if (selected || selecting || app.session.ai_remove.object_selection.is_some())
-                && ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Clear AI selection"))).clicked()
-            {
-                let _ = app.run("aiRemove.clearSelection", json!({}));
-            }
-            let message = app.session.ai_remove.message.clone();
-            if !message.is_empty() {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(crate::i18n::tr(&message)).size(12.0).color(t.text_dim));
-            }
-            if selecting {
-                ui.spinner();
-                ui.label(crate::i18n::tr("Selecting object…"));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-            }
-            if busy {
-                ui.spinner();
-                if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Cancel AI Remove"))).clicked() {
-                    let _ = app.run("aiRemove.cancel", json!({}));
-                }
-            }
-            if app.session.ai_remove.draft.is_some() {
-                ui.add_space(10.0);
-                divider(ui);
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(crate::i18n::tr("Preview shown on the photo. Accept to keep the result.")).size(12.0).color(t.text_dim));
-                let mut original = app.session.ai_remove.preview_original;
-                let response = ui.checkbox(&mut original, crate::i18n::tr("Show photo without AI draft"));
-                crate::widgets::register(ui, "aiRemovePreviewOriginal", response.rect);
-                if response.changed() {
-                    let _ = app.run("aiRemove.previewOriginal", json!({"enabled":original}));
-                }
-                ui.add_space(4.0);
-                if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(crate::i18n::tr("Accept AI Remove"))).clicked()
-                    && let Err(e) = app.run("aiRemove.accept", json!({}))
-                {
-                    app.toast(ui.ctx(), e);
-                }
-                if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Discard"))).clicked() {
-                    let _ = app.run("aiRemove.cancel", json!({}));
-                }
-            }
-            ui.add_space(6.0);
-        });
-    }
-    if !d.ai_edits.is_empty() {
-        divider(ui);
-        padded(ui, |ui| {
-            let t = Tokens::get(ui.ctx());
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::i18n::tr("Saved retouches")).font(t.semibold(13.0)).color(t.text_label));
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.y = 8.0;
-            for (i, edit) in d.ai_edits.iter().enumerate() {
-                if d.ai_edits[..i].iter().any(|earlier| earlier.removal_id() == edit.removal_id()) {
-                    continue;
-                }
-                ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
-                    let mut enabled = edit.enabled;
-                    if ui.checkbox(&mut enabled, crate::i18n::tr_format!("AI patch {}", edit.id)).changed() {
-                        let _ = app.run("aiRemove.update", json!({"id":edit.id,"enabled":enabled}));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_sized([60.0, 28.0], egui::Button::new(crate::i18n::tr("Delete"))).clicked() {
-                            let _ = app.run("aiRemove.update", json!({"id":edit.id,"delete":true}));
-                        }
-                    });
-                });
-            }
-            ui.add_space(4.0);
-        });
-    }
-    if !ai_mode {
-        // Visualize Spots (A): a black/white high-pass view that makes dust and specks stand out
-        padded(ui, |ui| {
-            let mut v = app.ui.visualize_spots;
-            if ui.checkbox(&mut v, crate::i18n::tr("Visualize Spots (A)")).changed() {
-                app.ui.visualize_spots = v;
-            }
-        });
-        let spec = lightcraft_develop::ControlSpec {
-            id: "ui.spotsThreshold",
-            label: "Threshold",
-            section: lightcraft_develop::Section::Detail,
-            min: 0.0,
-            max: 100.0,
-            default: 50.0,
-            step: 1.0,
-            decimals: 0,
-            track: lightcraft_develop::Track::Plain,
-        };
-        let out = slider(ui, &spec, app.ui.spots_threshold as f64, app.ui.visualize_spots, None);
-        if let Some(v) = out.value {
-            app.ui.spots_threshold = v as f32;
+        if (selected || selecting || app.session.ai_remove.object_selection.is_some())
+            && ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Clear AI selection"))).clicked()
+        {
+            let _ = app.run("aiRemove.clearSelection", json!({}));
         }
-        padded(ui, |ui| {
-            tool_overlay_options(app, ui);
-            ui.add_space(4.0);
-            if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() {
-                for i in (0..d.spots.len()).rev() {
-                    let _ = app.run("spot.delete", json!({"index": i}));
-                }
+        let message = app.session.ai_remove.message.clone();
+        if !message.is_empty() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(crate::i18n::tr(&message)).size(12.0).color(t.text_dim));
+        }
+        if selecting {
+            ui.spinner();
+            ui.label(crate::i18n::tr("Selecting object…"));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if busy {
+            ui.spinner();
+            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Cancel AI Remove"))).clicked() {
+                let _ = app.run("aiRemove.cancel", json!({}));
             }
-        });
-    }
+        }
+        if app.session.ai_remove.draft.is_some() {
+            ui.add_space(10.0);
+            divider(ui);
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Preview shown on the photo. Accept to keep the result.")).size(12.0).color(t.text_dim));
+            let mut original = app.session.ai_remove.preview_original;
+            if crop_checkbox(ui, "aiRemovePreviewOriginal", "Show photo without AI draft", &mut original) {
+                let _ = app.run("aiRemove.previewOriginal", json!({"enabled":original}));
+            }
+            ui.add_space(4.0);
+            if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(crate::i18n::tr("Accept AI Remove"))).clicked()
+                && let Err(e) = app.run("aiRemove.accept", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
+            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(crate::i18n::tr("Discard"))).clicked() {
+                let _ = app.run("aiRemove.cancel", json!({}));
+            }
+        }
+        ui.add_space(6.0);
+    });
 }
 
 /// Tool Overlay: when the spot and mask pins show on the photo (Auto / Always / Selected / Never;
 /// Shift+H steps through them). Remove and Masking panels.
 pub(crate) fn tool_overlay_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    use crate::state::ToolOverlay;
-    let modes = ToolOverlay::ALL.map(|m| (m, m.label(), m.name()));
-    let hint = "When pins show on the photo (Shift+H cycles)";
-    if let Some(m) = crate::widgets::labeled_dropdown(ui, "toolOverlay", "Tool Overlay", hint, &modes, app.ui.tool_overlay) {
-        let _ = app.run("view.toolOverlay", json!({"mode": m.name()}));
+    use crate::state::{RightPanel, ToolOverlay};
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::controls::disclosure::DisclosureGlyph;
+    use craft::ui::menu::{Menu, MenuItem};
+
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let owner = app.session.active();
+    let masking = app.ui.right == RightPanel::Masking;
+    let eligible = owner.is_some() && (!masking || app.ui.mask_pins);
+    let current = app.ui.tool_overlay;
+    let t = Tokens::get(ui.ctx());
+    let mut picked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(crate::i18n::tr("Tool Overlay")).color(t.text_dim));
+        let mut button = Button::new(crate::i18n::tr("Tool Overlay"))
+            .painted(crate::i18n::tr(current.label()).to_owned())
+            .trailing_icon(DisclosureGlyph::dropdown())
+            .tooltip(crate::i18n::tr("When pins show on the photo (Shift+H cycles)"))
+            .id_salt(("tool-overlay", owner, masking))
+            .enabled(real && eligible);
+        if button.measure_in(ui, craft::behavior::Proposal::Ideal).x > ui.available_width() {
+            ui.end_row();
+        }
+        let face = button.show(ui);
+        if !real {
+            return;
+        }
+        crate::widgets::register_response("dropdown:toolOverlay", face.response.rect, &face.response);
+        // As in curve_footer, the real SDK button activation opens for pointer,
+        // Enter and Space. The SDK owns menu focus, arrows, Tab and dismissal.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let slot = face.response.id.with("menu-open");
+        let mut open = ui
+            .data(|data| data.get_temp::<(u64, bool)>(slot))
+            .filter(|(last, _)| *last == pass || last.checked_add(1) == Some(pass))
+            .is_some_and(|(_, open)| open)
+            && eligible
+            && ui.is_enabled();
+        if eligible && ui.is_enabled() && face.clicked() {
+            open = !open;
+        }
+        let body_interactive = open;
+        Menu::new(crate::i18n::tr("Tool Overlay"))
+            .id_salt(("tool-overlay-menu", owner, masking))
+            .values()
+            .tab_exits()
+            .opened_by(&face.response, Trigger::Manual)
+            .open(Bind::bound(&mut open))
+            .show(ui, |ui, _| {
+                // Menu measures this body inside the same parent pass. The outer
+                // real flag cannot authorize aliases or actions in those callbacks.
+                let body_real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                // A closing layer may still paint; it must not keep live rows or
+                // expose aliases after Escape, a pick, or parent disablement.
+                if !body_interactive {
+                    ui.disable();
+                }
+                for mode in ToolOverlay::ALL {
+                    let row = MenuItem::new(crate::i18n::tr(mode.label()))
+                        .id_salt(("tool-overlay-mode", owner, masking, mode.name()))
+                        .entry_checked(mode == current);
+                    let row = if mode == current { row.default_stop() } else { row };
+                    let shown = row.show(ui);
+                    if body_interactive && body_real {
+                        crate::widgets::register_response(format!("toolOverlay:{}", mode.name()), shown.response.rect, &shown.response);
+                        if ui.is_enabled() && shown.ran {
+                            picked = Some(mode);
+                        }
+                    }
+                }
+            });
+        ui.data_mut(|data| data.insert_temp(slot, (pass, open)));
+    });
+    if real
+        && eligible
+        && ui.is_enabled()
+        && app.session.active() == owner
+        && (app.ui.right == RightPanel::Masking) == masking
+        && (!masking || app.ui.mask_pins)
+        && let Some(mode) = picked
+    {
+        let _ = app.run("view.toolOverlay", json!({"mode": mode.name()}));
     }
+}
+
+#[cfg(test)]
+#[path = "shared_tool_overlay_flow_tests.rs"]
+mod shared_tool_overlay_flow_tests;
+
+/// The photo, eye, eye count, the eye's geometry and its kind, which the numeric values belong to.
+type RedEyeOwner = (PhotoId, usize, usize, [u64; 4], bool);
+
+/// The engine interaction a Red Eye slider began, so only that drag's own interaction is cancelled.
+#[derive(Clone)]
+struct RedEyeGesture {
+    owner: RedEyeOwner,
+    control: String,
+    label: String,
+    original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+}
+
+/// The key of the gesture the real pass recorded.
+fn red_eye_gesture_key() -> egui::Id {
+    egui::Id::unique("red-eye-numeric-interaction-owner")
+}
+
+/// The key of the owner and pass the pass before ended at.
+fn red_eye_previous_key() -> egui::Id {
+    egui::Id::unique("red-eye-numeric-parent-pass")
+}
+
+/// Whether `gesture` is the interaction this adapter began.
+fn red_eye_owns(app: &LightcraftApp, gesture: &RedEyeGesture) -> bool {
+    app.ui.dragging_control.as_deref() == Some(gesture.control.as_str())
+        && app.session.interaction.as_ref().is_some_and(|interaction| {
+            interaction.photo == gesture.owner.0
+                && interaction.label == gesture.label
+                && std::sync::Arc::ptr_eq(&interaction.original, &gesture.original)
+        })
+}
+
+/// The eye whose values the numeric sliders show, as the owner an interaction on it is bound to.
+fn red_eye_target(app: &LightcraftApp, id: PhotoId, d: &lightcraft_develop::DevelopSettings) -> Option<RedEyeOwner> {
+    let selected = app.ui.eye.min(d.red_eye.len().saturating_sub(1));
+    d.red_eye
+        .get(selected)
+        .map(|eye| (id, selected, d.red_eye.len(), [eye.center.x.to_bits(), eye.center.y.to_bits(), eye.rx.to_bits(), eye.ry.to_bits()], eye.pet))
+}
+
+/// Cancels the gesture `spec`'s slider began when it cancelled the drag: only the exact engine
+/// interaction this adapter began, and only for the eye the gesture belongs to.
+fn red_eye_cancel(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, selected: Option<RedEyeOwner>) {
+    if let Some(gesture) = ui.data(|data| data.get_temp::<RedEyeGesture>(red_eye_gesture_key()))
+        && gesture.control == spec.id
+        && Some(gesture.owner) == selected
+    {
+        if red_eye_owns(app, &gesture) {
+            let _ = app.run("develop.cancelInteraction", json!({}));
+            app.ui.dragging_control = None;
+        }
+        ui.data_mut(|data| data.remove::<RedEyeGesture>(red_eye_gesture_key()));
+    }
+}
+
+/// The epoch of the numeric ownership, bumped whenever the eye, the interaction or this panel
+/// changes. A gesture that no longer belongs to the pass's owner is cancelled here, before the
+/// sliders draw.
+fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<RedEyeOwner>, real: bool, interactive: bool) -> u64 {
+    let (gesture_key, previous_key) = (red_eye_gesture_key(), red_eye_previous_key());
+    let gesture = ui.data(|data| data.get_temp::<RedEyeGesture>(gesture_key));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let previous = ui.data(|data| data.get_temp::<(Option<RedEyeOwner>, bool, u64, u64)>(previous_key));
+    let gap = previous.is_some_and(|(_, _, seen, _)| seen.saturating_add(1) < pass);
+    let rebound = previous.is_some_and(|(owner, enabled, _, _)| owner != selected || enabled != interactive);
+    let lost = gesture.as_ref().is_some_and(|gesture| !red_eye_owns(app, gesture));
+    let epoch = previous.map_or(0, |(_, _, _, epoch)| epoch.saturating_add(u64::from(gap || rebound || lost)));
+    if real {
+        if (gap || rebound || lost || !interactive || gesture.as_ref().is_some_and(|gesture| Some(gesture.owner) != selected))
+            && let Some(gesture) = &gesture
+        {
+            // Cancel only the exact engine interaction this adapter began. A
+            // foreign interaction with the same control name is not ours. The engine
+            // keeps an edit committed after the drag's snapshot (Reset Edits run
+            // mid-drag) instead of restoring over it.
+            if red_eye_owns(app, gesture) {
+                let _ = app.run("develop.cancelInteraction", json!({}));
+                app.ui.dragging_control = None;
+            } else if app.session.interaction.is_none() && app.ui.dragging_control.as_deref() == Some(gesture.control.as_str()) {
+                // A genuine panel/selection command may already have committed it.
+                app.ui.dragging_control = None;
+            }
+            ui.data_mut(|data| data.remove::<RedEyeGesture>(gesture_key));
+        }
+        ui.data_mut(|data| data.insert_temp(previous_key, (selected, interactive, pass, epoch)));
+    }
+    epoch
 }
 
 pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
+    // Numeric ownership belongs to the actual bound interaction. The earlier
+    // mode/delete controls and commands only gain real-pass action eligibility.
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
+    let selected = red_eye_target(app, id, &d);
+    let epoch = red_eye_epoch(app, ui, selected, real, interactive);
     header(ui, "Red Eye");
     padded(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (label, pet) in [("Red Eye", false), ("Pet Eye", true)] {
-                if text_button(ui, &format!("eyeMode-{}", if pet { "pet" } else { "red" }), label, app.ui.eye_pet == pet).clicked() {
+                if text_button(ui, &format!("eyeMode-{}", if pet { "pet" } else { "red" }), label, app.ui.eye_pet == pet).clicked() && interactive {
                     app.ui.eye_pet = pet;
                 }
             }
@@ -796,26 +1301,63 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             n = n
         ),
     );
+    // find(indexed id) returns a TEMPLATE spec: retain the old unindexed
+    // sliderLabel:/slider:/sliderValue: aliases; only the command payload is indexed.
+    let field = |ui: &mut egui::Ui, spec: &lightcraft_develop::ControlSpec, value: f64| {
+        // the record key callers read the row's parts under
+        let row = crate::widgets::SliderRow {
+            spec,
+            value,
+            enabled: interactive,
+            label: None,
+            salt: egui::Id::unique(("red-eye-field", selected, epoch)),
+            record: Some(egui::Id::unique(("red-eye-field-record", id, i, spec.id))),
+        };
+        let out = crate::widgets::slider_row(ui, &row);
+        (out, out.cancelled)
+    };
     for k in ["pupilSize", "darken"] {
         let cid = format!("redEye.{i}.{k}");
         let Some(spec) = lightcraft_develop::controls::find(&cid) else { continue };
         let v = lightcraft_develop::controls::get(&d, &cid).unwrap_or(spec.default);
-        let out = slider(ui, spec, v, true, None);
-        crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
+        let (out, cancelled) = field(ui, spec, v);
+        if cancelled {
+            red_eye_cancel(app, ui, spec, selected);
+        } else if interactive {
+            crate::panels::edit::apply_slider_out(app, spec, out, |app, v| app.run("develop.set", json!({"control": cid, "value": v})));
+            if out.drag_started
+                && let (Some(owner), Some(interaction)) = (selected, app.session.interaction.as_ref())
+            {
+                ui.data_mut(|data| {
+                    data.insert_temp(
+                        red_eye_gesture_key(),
+                        RedEyeGesture {
+                            owner,
+                            control: spec.id.to_owned(),
+                            label: interaction.label.clone(),
+                            original: interaction.original.clone(),
+                        },
+                    )
+                });
+            }
+            if out.drag_stopped {
+                ui.data_mut(|data| data.remove::<RedEyeGesture>(red_eye_gesture_key()));
+            }
+        }
     }
     padded(ui, |ui| {
         if eye.pet {
             let mut on = eye.catchlight.is_some();
-            if ui.checkbox(&mut on, crate::i18n::tr("Add Catchlight")).changed() {
+            if crop_checkbox(ui, "check:redeye.catchlight", "Add Catchlight", &mut on) {
                 let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
             }
             ui.add_space(4.0);
         }
         ui.horizontal(|ui| {
-            if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() {
+            if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() && interactive {
                 let _ = app.run("redeye.delete", json!({"index": i}));
             }
-            if n > 1 && text_button(ui, "eyeDeleteAll", crate::i18n::tr("Delete all"), false).clicked() {
+            if n > 1 && text_button(ui, "eyeDeleteAll", crate::i18n::tr("Delete all"), false).clicked() && interactive {
                 for k in (0..n).rev() {
                     let _ = app.run("redeye.delete", json!({"index": k}));
                 }
@@ -830,3 +1372,23 @@ fn upright_note(app: &mut LightcraftApp, ctx: &egui::Context, result: Option<&se
         app.toast_for(ctx, note.to_string(), 8.0);
     }
 }
+
+#[cfg(test)]
+#[path = "crop_checkboxes_external155_tests.rs"]
+mod crop_checkboxes_external155_tests;
+
+#[cfg(test)]
+#[path = "crop_aspect_flow_tests.rs"]
+mod crop_aspect_flow_tests;
+
+#[cfg(test)]
+#[path = "remove_controls_flow_tests.rs"]
+mod remove_controls_flow_tests;
+
+#[cfg(test)]
+#[path = "red_eye_controls_flow_tests.rs"]
+mod red_eye_controls_flow_tests;
+
+#[cfg(test)]
+#[path = "crop_overlay_flow_tests.rs"]
+mod crop_overlay_flow_tests;

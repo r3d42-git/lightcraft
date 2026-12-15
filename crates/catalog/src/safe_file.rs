@@ -22,6 +22,8 @@
 //!   and sync, plus a read-back check, and the file then appears under its final name **without
 //!   replacing anything** (a hard link, which fails on a taken name; where the volume has no hard
 //!   links, an exclusive create that claims the name, then a rename over that placeholder).
+//! - [`read_regular`] reads a file named by a library or a user: the OPENED file must be a regular
+//!   file within a byte cap (a link to an endless source, a FIFO or a device is refused).
 //! - [`same_file`] tells whether two paths name the same file on disk (device + inode on Unix,
 //!   volume serial number + file index on Windows,
 //!   resolved paths elsewhere), for "is this target an original?" checks.
@@ -102,7 +104,7 @@ impl ReplacementSecurity {
         Ok(())
     }
 
-    fn apply(&self, file: &File) -> io::Result<()> {
+    fn apply(&self, file: &File, private: bool) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, fchown};
@@ -111,9 +113,37 @@ impl ReplacementSecurity {
                 fchown(file, Some(self.owner.0), Some(self.owner.1))?;
             }
         }
-        file.set_permissions(self.permissions.clone())?;
-        self.acl.apply(file)
+        if !private {
+            file.set_permissions(self.permissions.clone())?;
+            self.acl.apply(file)?;
+        }
+        Ok(())
     }
+}
+
+/// The whole of the regular file at `path`, at most `max` bytes: a link to a device, a FIFO or a
+/// file that grows while it is read is refused, never read to EOF.
+pub fn read_regular(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    // A FIFO can wait for a writer before we get a handle to check.
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} bytes is more than the {max} allowed", meta.len())));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("more than the {max} bytes allowed")));
+    }
+    Ok(bytes)
 }
 
 thread_local! {
@@ -193,6 +223,7 @@ pub fn sync_dir(dir: &Path) {
 }
 
 /// A new, empty temp file next to `path` (hidden, unique in this process and folder).
+/// Private staging uses an owner-only file inside a directory without inherited ACLs.
 fn create_temp(path: &Path, private: bool) -> io::Result<(TempFile, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
     if path.file_name().is_none() {
@@ -226,7 +257,14 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(TempFile, File)> {
             None
         };
         let tmp = if private { staging.join("contents") } else { staging };
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
             Ok(f) => match f.try_clone() {
                 Ok(cleanup) => return Ok((TempFile { path: tmp, private_dir, cleanup, published: false }, f)),
                 Err(e) => {
@@ -256,11 +294,16 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(TempFile, File)> {
 
 /// Write a temp file next to `path` with what `fill` writes, synced to disk when `sync`. On
 /// failure the temp file is removed. Returns its path and length.
-fn write_temp(path: &Path, sync: bool, replacing: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(TempFile, u64)> {
-    let security = if replacing { ReplacementSecurity::read(path)? } else { None };
-    let (tmp, file) = create_temp(path, security.is_some())?;
+fn write_temp(
+    path: &Path,
+    sync: bool,
+    private: bool,
+    security: Option<ReplacementSecurity>,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<(TempFile, u64)> {
+    let (tmp, file) = create_temp(path, private || security.is_some())?;
     if let Some(security) = &security {
-        security.apply(&file)?;
+        security.apply(&file, private)?;
     }
     let r = (|| {
         let limit = FAIL_AFTER.with(Cell::get);
@@ -289,19 +332,26 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 /// [`write_atomic`] with streamed content: `fill` writes it (an error aborts and leaves the old
 /// file). Returns the length written.
 pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    replace_with(path, true, fill)
+    replace_with(path, true, false, fill)
+}
+
+/// [`write_atomic`] for a secret (an API key): the temp file is created readable by its owner only
+/// (`0600` on Unix) before any byte is written, so the content is never readable by other users,
+/// not even while it is written. Elsewhere the folder's permissions apply.
+pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace_with(path, true, true, &mut |w| w.write_all(data)).map(|_| ())
 }
 
 /// Replace (or create) `path` with `data` atomically but **without syncing** it to disk — only for
 /// outputs that can always be recreated (exports, renders, screenshots); see the module docs.
 /// Anything that can't be made again goes through [`write_atomic`].
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, false, &mut |w| w.write_all(data)).map(|_| ())
+    replace_with(path, false, false, &mut |w| w.write_all(data)).map(|_| ())
 }
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
-fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    let (mut tmp, n) = write_temp(path, sync, true, fill)?;
+fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    let (mut tmp, n) = write_temp(path, sync, private, ReplacementSecurity::read(path)?, fill)?;
     fs::rename(&tmp.path, path)?;
     tmp.published = true;
     if sync {
@@ -324,7 +374,7 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (mut tmp, _) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    let (mut tmp, _) = write_temp(&first, true, false, None, &mut |w| w.write_all(data))?;
     let r = (|| {
         // Kept (issue #134 point 4): these files replace raws (Convert / Copy as DNG) or become
         // library photos (merges). On a local disk the read usually comes from the cache, but on a
@@ -447,6 +497,31 @@ fn compare_files(a: &Path, b: &Path, strict: bool) -> io::Result<bool> {
     }
 }
 
+/// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
+/// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
+/// compares resolved paths in lower case, two files a folder that tells letter case apart holds
+/// as `IMG.JPG` and `img.jpg` are not taken for one by their names (on ReFS two files can still
+/// share a 64-bit file index). `None` when either identity can't be read (a path that doesn't
+/// exist, a file index of 0, a platform without one).
+pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (ma, mb) = (fs::metadata(a).ok()?, fs::metadata(b).ok()?);
+        Some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(windows)]
+    {
+        let (ia, ib) = file_ids(a, b).ok()?;
+        (ia.1 != 0 && ib.1 != 0).then_some(ia == ib)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        None
+    }
+}
+
 /// The volume serial number and file index of `a` and `b`, read while both files are open.
 #[cfg(windows)]
 fn file_ids(a: &Path, b: &Path) -> io::Result<((u64, u64), (u64, u64))> {
@@ -480,6 +555,27 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_private_file_is_owner_only_from_its_creation() {
+        let d = temp("private");
+        let p = d.join("keys.json");
+        fs::write(&p, b"old").unwrap();
+        write_atomic_private(&p, b"secret").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"secret");
+        assert_eq!(names(&d), vec!["keys.json".to_string()], "no temp file left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // the temp file was created 0600 and renamed: the mode is the one it was created with
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            let (tmp, f) = create_temp(&p, true).unwrap();
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "owner-only before a byte is written");
+            drop(f);
+            drop(tmp);
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -595,6 +691,9 @@ mod tests {
         assert!(same_file(&p, &linked), "a hard link is the same file");
         assert!(same_file(&linked, &p));
         assert!(!same_file(&p, &d.join("copy.png")), "a copy with the same content and length is another file");
+        assert_eq!(same_file_identity(&p, &linked), Some(true), "a hard link is the same file");
+        assert_eq!(same_file_identity(&p, &d.join("copy.png")), Some(false), "a copy with the same content and length is another file");
+        assert_eq!(same_file_identity(&p, &d.join("missing.png")), None, "a missing file has no identity");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -762,6 +861,42 @@ mod tests {
             "publishing and cleanup must keep a new file's inherited ACL"
         );
         assert_eq!(names(&d), vec!["existing.txt", "new.txt"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_refuses_a_fifo_without_a_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = temp("fifo");
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let link = dir.join("file");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_regular(link, 100)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            // Release a blocked open on regression without waiting for a reader ourselves.
+            let _ = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result.expect("waited for a FIFO writer").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_regular_refuses_what_is_not_a_regular_file_within_the_cap() {
+        let d = temp("read-regular");
+        let p = d.join("a");
+        fs::write(&p, b"abcd").unwrap();
+        assert_eq!(read_regular(&p, 4).unwrap(), b"abcd");
+        assert!(read_regular(&p, 3).is_err());
+        assert!(read_regular(&d, 100).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", d.join("z")).unwrap();
+            assert!(read_regular(d.join("z"), 1 << 20).is_err());
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }

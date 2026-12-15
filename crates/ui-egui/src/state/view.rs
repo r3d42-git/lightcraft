@@ -16,6 +16,8 @@ pub enum ViewMode {
     Reference,
     /// A card per person named on faces (close-up, name, photo count).
     People,
+    /// Geographic map view plotting photos by GPS coordinates.
+    Map,
 }
 
 /// The right-hand tool/panel shown next to the tool strip.
@@ -50,9 +52,6 @@ impl RightPanel {
         matches!(self, RightPanel::Edit | RightPanel::Profiles | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye)
     }
 }
-
-/// Maximum percentage for continuous navigation and keyboard zoom steps.
-pub const MAX_ZOOM: f32 = 1600.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -345,6 +344,10 @@ impl LightsOut {
 
 /// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
 pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
+
+/// Highest detail zoom (percent): zoom in, pinch and the wheel stop here. The window is rendered at 100 % and the
+/// GPU magnifies it, so a closer zoom costs nothing more.
+pub const MAX_ZOOM: f32 = 1600.0;
 
 /// Grid thumbnail size (points): the bottom-bar slider's range, and the `=` / `-` keys' step
 /// (`view.thumbSizeUp` / `view.thumbSizeDown`), about a thirteenth of the range.
