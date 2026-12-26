@@ -2419,7 +2419,7 @@ mod tests {
     fn generic_chroma_carrier_preserves_every_process_light_mapping() {
         let chroma = [1.6, 1.5, 1.4, 1.3, 1.2, 1.1, 1.0, 1.0];
         let plain = SourceInfo { raw: true, ..Default::default() };
-        let carrier = SourceInfo { camera_tone: Some(crate::tone::CameraTone::generic().with_chroma(chroma).unwrap()), ..plain.clone() };
+        let carrier = SourceInfo { camera_tone: Some(crate::tone::CameraTone::generic().unwrap().with_chroma(chroma).unwrap()), ..plain.clone() };
         for process in Process::ALL {
             for (contrast, whites, blacks) in [(0.0, 0.0, 0.0), (60.0, -35.0, -40.0), (-60.0, 70.0, 45.0)] {
                 let mut settings = DevelopSettings { process: process.version(), ..Default::default() };

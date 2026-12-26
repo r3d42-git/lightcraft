@@ -21,12 +21,12 @@ impl CameraTone {
     /// Carry a file-local chroma curve while retaining the exact generic RAW luminance map.
     /// The representative SDR knots remain available to consumers that inspect camera curves;
     /// rendering selects the generic process-specific LUT rather than interpolating these knots.
-    pub fn generic() -> Self {
+    pub fn generic() -> Option<Self> {
         let knots = std::array::from_fn(|i| {
             let x = GREY * 2f32.powf(-12.0 + 14.0 * i as f32 / 31.0);
             [x, generic_reference(false).apply(x)]
         });
-        Self { generic_luminance: true, ..Self::new(knots).expect("fixed neutral samples form a valid tone curve") }
+        Some(Self { generic_luminance: true, ..Self::new(knots)? })
     }
 
     /// Carry the verified database shading removed from the camera reference. Rendering may then
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn generic_chroma_carrier_keeps_exact_adjusted_sdr_hdr_luminance() {
         let chroma = [1.7, 1.6, 1.4, 1.3, 1.2, 1.1, 1.0, 1.0];
-        let curve = CameraTone::generic().with_chroma(chroma).unwrap();
+        let curve = CameraTone::generic().unwrap().with_chroma(chroma).unwrap();
         assert!(curve.is_generic());
         let ordinary = CameraTone::new(*curve.knots()).unwrap().with_chroma(chroma).unwrap();
         let reference = ToneMap::camera(&ordinary, 0.0, 0.0, 0.0);
@@ -205,7 +205,7 @@ mod tests {
         let old = serde_json::json!({"knots": plain.knots(), "chroma": plain.chroma()});
         assert_eq!(serde_json::to_value(plain).unwrap(), old);
         assert!(!serde_json::from_value::<CameraTone>(old).unwrap().is_generic());
-        let carrier = CameraTone::generic().with_chroma([1.5; CHROMA_N]).unwrap();
+        let carrier = CameraTone::generic().unwrap().with_chroma([1.5; CHROMA_N]).unwrap();
         let header = serde_json::json!({"tone": carrier});
         let decoded: CameraTone = serde_json::from_value(header["tone"].clone()).unwrap();
         assert_eq!(decoded, carrier);

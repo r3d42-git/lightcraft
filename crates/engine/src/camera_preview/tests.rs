@@ -2727,7 +2727,7 @@ fn smoothing_preserves_the_reference_shading_and_generic_tone_mode() {
         lightcraft_develop::EmbeddedVignette { k: [0.4, 0.05, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.7 };
     let (rendered, _) = rendered_and_tagged(spike_tone(1).with_reference_unshaded(vignette));
     assert_eq!(rendered.reference_unshaded(), Some(&vignette));
-    let generic = CameraTone::generic().with_chroma([1.3; 8]).unwrap().with_reference_unshaded(vignette);
+    let generic = CameraTone::generic().unwrap().with_chroma([1.3; 8]).unwrap().with_reference_unshaded(vignette);
     assert_eq!(rendered_and_tagged(generic).0, generic);
 }
 
@@ -5884,10 +5884,10 @@ fn registered_tone_does_not_pool_a_measured_shadow_range_into_one_level() {
         let x = 0.0005 * (1500_f64).powf(i as f64 / 4096.0);
         pairs.push((x, x / (0.28 + x)));
     }
-    let tone = super::tone::fit_registered(&pairs, CameraTone::generic()).unwrap();
+    let tone = super::tone::fit_registered(&pairs, CameraTone::generic().unwrap()).unwrap();
     assert!(tone.knots().windows(2).all(|p| p[1][0] > p[0][0] && p[1][1] > p[0][1]));
     assert!((tone.apply(0.05) - 0.05 / 0.33).abs() < 0.012);
-    assert!(super::tone::fit_registered(&[(0.08, 0.17); 512], CameraTone::generic()).is_none());
+    assert!(super::tone::fit_registered(&[(0.08, 0.17); 512], CameraTone::generic().unwrap()).is_none());
 }
 
 /// The measured colour a partial look takes ([`measured_colour`]) develops the sensor proxy as the model's spectral

@@ -93,7 +93,7 @@ pub(super) fn recover_chroma(look: &CameraLook, sensor: &Rgb32f, reference: &Rgb
 /// table when the independent tiles confirm an improvement over the chroma gain alone.
 pub(super) fn recover_fallback(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool]) -> Option<CameraLook> {
     let mut look = CameraLook {
-        tone: CameraTone::generic(),
+        tone: CameraTone::generic()?,
         matrix: Mat3::IDENTITY,
         hue_sat: None,
         provenance: LookProvenance { partial: true, ..Default::default() },

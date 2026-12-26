@@ -121,7 +121,7 @@ fn newer_processes_preserve_the_raw_generic_fallback() {
         let v = 0.001 + (x + y * 64) as f32 / 3072.0 * 3.0;
         [v, v * 0.7, v * 0.4]
     });
-    let info = SourceInfo { raw: true, camera_tone: Some(crate::tone::CameraTone::generic()), ..Default::default() };
+    let info = SourceInfo { raw: true, camera_tone: crate::tone::CameraTone::generic(), ..Default::default() };
     for (contrast, blacks) in [(0.0, 0.0), (35.0, -24.0), (-20.0, 30.0)] {
         let mut s = on(Process::V6, 0.0);
         s.light.contrast = contrast;

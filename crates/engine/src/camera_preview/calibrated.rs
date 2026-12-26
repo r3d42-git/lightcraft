@@ -44,12 +44,10 @@ pub(super) fn with_reference(
     let regional = super::tone::fit_registered(&clean, tone).unwrap_or(tone);
     let hue_sat = super::hue_sat::fit_hue_sat_prior(&colours, &matrix, p.hue_sat.as_ref()).or_else(|| p.hue_sat.clone());
     let base = CameraLook { matrix, tone: regional, hue_sat, provenance: LookProvenance { profile: true, ..Default::default() } };
-    let prior = legacy.cloned().unwrap_or_else(|| CameraLook {
-        matrix: lightcraft_color::Mat3::IDENTITY,
-        tone: CameraTone::generic(),
-        hue_sat: None,
-        provenance: Default::default(),
-    });
+    let prior = match legacy {
+        Some(look) => look.clone(),
+        None => CameraLook { matrix: lightcraft_color::Mat3::IDENTITY, tone: CameraTone::generic()?, hue_sat: None, provenance: Default::default() },
+    };
     let evaluate = |look: &CameraLook| score(look, &sensor, &reference, &clipped);
     let before = evaluate(&prior)?;
     let calibrated = evaluate(&base)?;

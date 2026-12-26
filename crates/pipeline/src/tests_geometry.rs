@@ -771,7 +771,7 @@ fn reference_unshaded_only_omits_matching_automatic_database_vignette() {
     let mut info = SourceInfo {
         raw: true,
         lens: Some(lens),
-        camera_tone: Some(crate::tone::CameraTone::generic().with_reference_unshaded(vignette)),
+        camera_tone: Some(crate::tone::CameraTone::generic().unwrap().with_reference_unshaded(vignette)),
         ..Default::default()
     };
     let src = Rgb32f::from_fn(80, 60, |_, _| [0.2; 3]);
@@ -814,14 +814,14 @@ fn reference_unshaded_only_omits_matching_automatic_database_vignette() {
     info.raw = false;
     assert_eq!(crate::frame_for(&src, &info, &settings, true).warp.unwrap().lens_vig, 1.0);
     info.raw = true;
-    info.camera_tone = Some(crate::tone::CameraTone::generic());
+    info.camera_tone = crate::tone::CameraTone::generic();
     assert_eq!(crate::frame_for(&src, &info, &settings, true).warp.unwrap().lens_vig, 1.0);
 }
 
 #[test]
 fn reference_unshaded_survives_smart_tone_serialization_and_old_tones_default_absent() {
     use crate::tone::CameraTone;
-    let old = CameraTone::generic();
+    let old = CameraTone::generic().unwrap();
     let old_wire = serde_json::to_value(old).unwrap();
     assert!(old_wire.get("reference_unshaded").is_none());
     assert!(serde_json::from_value::<CameraTone>(old_wire.clone()).unwrap().reference_unshaded().is_none());
