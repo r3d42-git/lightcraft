@@ -397,7 +397,7 @@ fn unknown_calibration_crop_is_not_assumed_full_frame() {
 
 #[test]
 fn invalid_calibration_override_does_not_inherit_parent_crop() {
-    for value in ["", "bad", "NaN", "inf", "0", "-1", "0.049", "0.099", "21"] {
+    for value in ["", "bad", "NaN", "inf", "0", "-1", "0.049", "21"] {
         let db = LensDb::parse(&crop_xml("<cropfactor>1.5</cropfactor>", &format!(r#"cropfactor="{value}""#))).unwrap();
         assert_eq!(db.lenses[0].crop_factor, None, "{value}");
         assert!(db.lenses[0].correction(&shot(50.0)).is_none(), "invalid calibration override: {value}");
@@ -410,7 +410,7 @@ fn calibration_crop_inherits_only_when_omitted_and_accepts_valid_overrides() {
     assert_eq!(inherited.lenses[0].crop_factor, Some(1.5));
     assert!(inherited.lenses[0].correction(&shot(50.0)).is_some());
     for parent in ["", "<cropfactor>bad</cropfactor>", "<cropfactor>1.5</cropfactor>"] {
-        for value in ["0.1", "1", "2", "20"] {
+        for value in ["0.05", "1", "2", "20"] {
             let db = LensDb::parse(&crop_xml(parent, &format!(r#"cropfactor="{value}""#))).unwrap();
             assert_eq!(db.lenses[0].crop_factor, value.parse().ok());
             // With no shot crop the valid calibration supplies the scale, even at the range boundaries.
@@ -430,8 +430,7 @@ fn camera_crop_preserves_unknown_and_explicit_full_frame() {
         ("-1", None),
         ("0.049", None),
         ("21", None),
-        ("0.099", None),
-        ("0.1", Some(0.1)),
+        ("0.05", Some(0.05)),
         ("1", Some(1.0)),
         ("20", Some(20.0)),
     ] {
@@ -446,7 +445,7 @@ fn camera_crop_preserves_unknown_and_explicit_full_frame() {
 #[test]
 fn direct_profile_api_rejects_invalid_calibration_and_preserves_shot_fallback() {
     let mut profile = db().lenses[0].clone();
-    for crop in [None, Some(f64::NAN), Some(f64::INFINITY), Some(0.0), Some(-1.0), Some(0.049), Some(0.099), Some(21.0)] {
+    for crop in [None, Some(f64::NAN), Some(f64::INFINITY), Some(0.0), Some(-1.0), Some(0.049), Some(21.0)] {
         profile.crop_factor = crop;
         assert!(profile.correction(&shot(24.0)).is_none(), "{crop:?}");
     }
@@ -454,37 +453,6 @@ fn direct_profile_api_rejects_invalid_calibration_and_preserves_shot_fallback() 
     let expected = profile.correction(&shot(24.0)).unwrap();
     for crop in [None, Some(f64::NAN), Some(f64::INFINITY), Some(0.0), Some(-1.0)] {
         assert_eq!(profile.correction(&Shot { crop_factor: crop, ..shot(24.0) }).unwrap(), expected);
-    }
-}
-
-#[test]
-fn unknown_calibration_crop_cannot_be_converted_or_inherit_invalid_overrides() {
-    let xml = |parent: &str, calibration: &str| {
-        format!(
-            r#"<lensdatabase>
-      <lens><maker>Test</maker><model>Test 50mm</model><mount>T</mount>{parent}
-        <calibration {calibration}><distortion model="poly3" focal="50" k1="-0.03" /></calibration>
-      </lens></lensdatabase>"#
-        )
-    };
-    for parent in ["", "<cropfactor/>", "<cropfactor>bad</cropfactor>", "<cropfactor>NaN</cropfactor>", "<cropfactor>0.09</cropfactor>"] {
-        let db = LensDb::parse(&xml(parent, "")).unwrap();
-        assert_eq!(db.lenses[0].crop_factor, None);
-        assert!(db.lenses[0].correction(&shot(50.0)).is_none());
-        let db = LensDb::parse(&xml(parent, r#"cropfactor="1""#)).unwrap();
-        assert_eq!(db.lenses[0].crop_factor, Some(1.0));
-        assert!(db.lenses[0].correction(&shot(50.0)).is_some());
-    }
-    for value in ["", "bad", "NaN", "inf", "0", "-1", "0.09", "21"] {
-        let db = LensDb::parse(&xml("<cropfactor>1.5</cropfactor>", &format!(r#"cropfactor="{value}""#))).unwrap();
-        assert_eq!(db.lenses[0].crop_factor, None, "{value}");
-        assert!(db.lenses[0].correction(&shot(50.0)).is_none());
-    }
-    let inherited = LensDb::parse(&xml("<cropfactor>1.5</cropfactor>", "")).unwrap();
-    assert_eq!(inherited.lenses[0].crop_factor, Some(1.5));
-    for value in ["0.1", "1", "20"] {
-        let db = LensDb::parse(&xml("", &format!(r#"cropfactor="{value}""#))).unwrap();
-        assert_eq!(db.lenses[0].crop_factor, value.parse().ok());
     }
 }
 

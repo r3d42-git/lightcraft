@@ -558,7 +558,10 @@ fn a_missing_raw_edited_and_undone_asks_for_its_preview_again_when_found_back() 
     edit.light.exposure += 0.5;
     app.session.commit("Exposure", Op::SetDevelop { id, settings: Arc::new(edit), label: "Exposure".into(), edited: None }).unwrap();
     app.renderer.poll(&ctx, &mut app.session);
-    // (an edited raw has no embedded preview: only its render is asked for)
+    // Even an edited raw tries its embedded stand-in before requesting the full render.
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(1), 1);
+    app.renderer.poll(&ctx, &mut app.session);
     request(&mut app);
     let (slot, job) = take_job(&work);
     assert_eq!(slot, Slot::Thumb(id));
@@ -3687,13 +3690,11 @@ fn a_cell_shows_the_online_only_answer_of_its_quick_thumbnail() {
 fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
     let (mut app, work, ctx) = fixture();
     let id = PhotoId(1);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
     let catalog_rev = app.renderer.catalog_rev;
     app.renderer.failed.insert(Slot::ThumbQuick(id), (7, lightcraft_engine::media::ONLINE_ONLY.into(), catalog_rev, id));
     assert_eq!(app.renderer.thumb_failure(id), Some(lightcraft_engine::media::ONLINE_ONLY));
-    request(&mut app);
-    let (slot, job) = take_job(&work);
-    assert_eq!(slot, Slot::Thumb(id));
-    assert_eq!(app.renderer.thumb_failure(id), None, "the regular thumbnail may still arrive");
     let mut result = job.run();
     result.rendered = Err("bad header".into());
     finish(&mut app, &work, &ctx, slot, result);

@@ -259,7 +259,11 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
     }
     // targeted adjustment: pick the attribute, then drag on the photo
     // The swatch row above already leaves gap.row, so this row only adds its own below.
-    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
+    // Give the three buttons the same room as the target icon on the group rows.
+    let mut margin = crate::widgets::panel_margin(0.0, gap.row);
+    margin.left -= gap.item as i8;
+    margin.right -= gap.item as i8;
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         const GAP: f32 = 6.0;
         const MIN_GAP: f32 = 2.0;
         const ICON: f32 = 20.0;

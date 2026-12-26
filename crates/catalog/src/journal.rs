@@ -170,6 +170,8 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
+/// Before v18 R3D used its own denoiser field, even after stock introduced Enhance pins.
+const LAST_LEGACY_R3D: u32 = 17;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
@@ -467,6 +469,18 @@ impl<T> ProtectedOp<T> {
             | ProtectedOp::PinnedAlbumOrder { change } => change,
         }
     }
+}
+
+fn has_legacy_denoise_state(op: &Op) -> bool {
+    match op {
+        Op::SetDenoiseState { .. } => true,
+        Op::Batch { ops } => ops.iter().any(has_legacy_denoise_state),
+        _ => false,
+    }
+}
+
+fn has_r3d_settings(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.auto_tone.is_some() || !s.ai_edits.is_empty() || s.optics.profile_vignetting_manual
 }
 
 fn has_start_step(op: &Op) -> bool {
@@ -980,6 +994,11 @@ impl Journal {
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
         let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
 
+        // Stock introduced per-edit pins in v15, R3D in v18. Only migrate overlapping
+        // versions with fork-specific settings or a legacy fork journal operation.
+        let overlapping = snapshot_version.is_some_and(|v| (DENOISER_FORMAT_VERSION..=LAST_LEGACY_R3D).contains(&v));
+        let mut legacy_r3d = overlapping && catalog.photos().any(|photo| photo.settings_holders().any(|s| has_r3d_settings(s)));
+
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
         let mut good_end = 0usize;
@@ -1020,6 +1039,7 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
+                    legacy_r3d = legacy_r3d || (overlapping && (has_legacy_denoise_state(&op) || any_settings(&op, has_r3d_settings)));
                     unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
@@ -1058,7 +1078,7 @@ impl Journal {
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
         let older = (!report.created && snapshot_version != Some(VERSION)).then(|| snapshot_version.unwrap_or(0));
-        if older.is_some_and(|version| version < DENOISER_FORMAT_VERSION) {
+        if legacy_r3d || older.is_some_and(|version| version < DENOISER_FORMAT_VERSION) {
             catalog.pin_legacy_denoise(resolve)?;
         }
         if let Some(at) = damaged_at {
@@ -1436,15 +1456,13 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|v| v < R3D_FORMAT_VERSION)
-                && any_settings(op, |s| !s.ai_edits.is_empty() || s.optics.profile_vignetting_manual)
-            {
+            let line = if self.behind.is_some_and(|v| v < R3D_FORMAT_VERSION) && any_settings(op, has_r3d_settings) {
                 record(seq, serde_json::to_string(&ProtectedOp::R3dSettings { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
-            } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
+            } else if self.behind.is_some_and(|version| version <= LAST_LEGACY_R3D) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)

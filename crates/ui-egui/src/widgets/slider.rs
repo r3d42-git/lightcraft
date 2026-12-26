@@ -106,7 +106,12 @@ pub(crate) fn slider_on(
     if !real(ui) {
         return SliderOut::default();
     }
-    summarize(&shown.events, value)
+    let mut out = summarize(&shown.events, value);
+    // Confirming the default strength still switches Auto to Manual. A typed edit can span several passes.
+    if spec.id == "optics.profileVignetting" && value == spec.default && shown.events.committed() == Some(&value) {
+        out.value = Some(value);
+    }
+    out
 }
 
 /// [`slider`], its state kept apart per `salt` (the photo it edits).
@@ -120,12 +125,7 @@ pub(crate) fn slider_row(ui: &mut Ui, row: &Row<'_>) -> SliderOut {
     if !real(ui) {
         return SliderOut::default();
     }
-    let mut out = summarize(&shown.events, row.value);
-    // Confirming the default strength still switches Auto to Manual. A typed edit can span several passes.
-    if row.spec.id == "optics.profileVignetting" && row.value == row.spec.default && shown.events.committed() == Some(&row.value) {
-        out.value = Some(row.value);
-    }
-    out
+    summarize(&shown.events, row.value)
 }
 
 /// Whether this pass acts: never a sizing pass or the framework's measuring pass.

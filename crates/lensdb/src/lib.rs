@@ -499,7 +499,7 @@ fn mount(n: &xml::Node) -> Option<Mount> {
 }
 
 fn crop_of(s: Option<&str>) -> Option<f64> {
-    s.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && (0.1..=20.0).contains(v))
+    s.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && (0.05..=20.0).contains(v))
 }
 
 fn aspect_of(s: Option<&str>) -> Option<f64> {
@@ -699,8 +699,8 @@ impl Profile {
         if !(w >= 2.0 && h >= 2.0 && w.is_finite() && h.is_finite() && shot.focal.is_finite() && shot.focal > 0.0) {
             return None;
         }
-        let calibration_crop = self.crop_factor.filter(|c| c.is_finite() && (0.1..=20.0).contains(c))?;
-        let cam = shot.crop_factor.filter(|c| c.is_finite() && (0.1..=20.0).contains(c)).unwrap_or(calibration_crop);
+        let calibration_crop = self.crop_factor.filter(|c| c.is_finite() && (0.05..=20.0).contains(c))?;
+        let cam = shot.crop_factor.filter(|c| c.is_finite() && *c > 0.0).unwrap_or(calibration_crop);
         // DNG radius (1 = image half diagonal) → lensfun radii
         let to_vig = calibration_crop / cam;
         let to_dist = to_vig * (1.0 + self.aspect_ratio * self.aspect_ratio).sqrt();

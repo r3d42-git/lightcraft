@@ -211,11 +211,6 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
     Some(p)
 }
 
-/// External profiles live outside the binary. An explicit environment path takes precedence.
-pub fn database_dir() -> Option<PathBuf> {
-    dir()
-}
-
 /// Bump when a file could gain a missing profile or part of one. A different database also retries those files.
 const LOOKUP_RULES: u32 = 4;
 
@@ -229,7 +224,7 @@ pub fn stamp(db: &LensDb) -> String {
 /// Identity of exactly the database this process uses, not files that may have changed since it
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
-pub fn cache_key() -> u64 {
+pub(crate) fn cache_key() -> u64 {
     static KEY: RwLock<Option<(Arc<LensDb>, u64)>> = RwLock::new(None);
     let Some(db) = database() else { return 0 };
     let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);

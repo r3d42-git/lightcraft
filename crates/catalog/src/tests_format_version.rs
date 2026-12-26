@@ -946,6 +946,38 @@ fn older_catalogs_already_carrying_infrared_require_an_upgrade() {
 }
 
 #[test]
+fn only_legacy_r3d_catalogs_need_a_model_in_the_overlapping_formats() {
+    for version in [15, 16, 17, 18] {
+        for journal in [false, true] {
+            let mut base = Catalog::new();
+            let id = base.alloc_photo_id();
+            let mut photo = Photo::new(id, Source::File { path: "/p/a.dng".into() }, "a.dng", "DNG", 160, 120, "");
+            let mut settings = DevelopSettings::default();
+            settings.enhance.denoise = 37.0;
+            settings.enhance.denoise_on = Some(false);
+            let files = MemStore::new();
+            if journal {
+                let op = Op::SetDenoiseState { id, settings: Arc::new(settings), history: vec![], versions: vec![], local_baseline: None };
+                let record = encode_record(3, &Op::Batch { ops: vec![op] });
+                files.set(LOG, format!("{record}\n").into_bytes());
+            } else {
+                settings.optics.profile_vignetting_manual = true;
+                photo.develop = Arc::new(settings);
+            }
+            base.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            files.set(SNAPSHOT, snap_at(version, &base, ""));
+            let pin = DenoiseModelPin { id: "legacy".into(), version: "1".into(), sha256: None };
+            let (_, _, report) = Journal::open_with_legacy_denoise(Box::new(files.clone()), || Ok(pin.clone())).unwrap();
+            assert_eq!(report.failed, 0);
+            let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+            let enhance = &reopened.photo(id).unwrap().develop.enhance;
+            assert_eq!(enhance.denoise_model.as_ref(), (version < 18).then_some(&pin));
+            assert_eq!(enhance.denoise_on, Some(false));
+        }
+    }
+}
+
+#[test]
 fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse() {
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();

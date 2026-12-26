@@ -24,7 +24,7 @@ pub struct SpaceHand {
     since: f64,
     photo: lightcraft_catalog::PhotoId,
     library: u64,
-    /// A pointer button went down while it was held: letting go is not a tap.
+    /// The pointer or wheel was used while it was held: letting go is not a tap.
     used: bool,
     /// The hand interrupted a press owned by the tool, so egui cannot reassign its response.
     inherited_press: bool,
@@ -97,7 +97,8 @@ pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect,
         (Some((pane, img)), Some(q)) if pane.contains(q) => (pane, img),
         _ => main,
     };
-    if resp.is_pointer_button_down_on()
+    let scrolled = resp.hovered() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
+    if (resp.is_pointer_button_down_on() || scrolled)
         && let Some(hand) = app.space_hand.as_mut()
     {
         hand.used = true;

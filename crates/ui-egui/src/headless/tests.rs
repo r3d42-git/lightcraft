@@ -2,7 +2,7 @@
 #[test]
 fn denoise_method_picker_changes_only_the_current_photo() {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
-    let mut h = demo([1400.0, 900.0]);
+    let mut h = demo([1400.0, 1400.0]);
     let t = Duration::from_secs(10);
     let dir = std::env::temp_dir().join(format!("lc-ui-denoise-method-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -40,14 +40,16 @@ fn denoise_method_picker_changes_only_the_current_photo() {
     h.request("ui.set", json!({"view":"detail"}), t);
     h.app.ui.open_sections = vec!["detail".into()];
     h.settle(SETTLE);
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"denoise:method"}), t)["ok"], true);
+    let r = h.request("ui.clickWidget", json!({"id":"denoise:method"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.step();
     let widgets = h.request("ui.widgets", json!({}), t).to_string();
     for method in ["builtin", "lightcraft-bayer"] {
         assert!(widgets.contains(&format!("denoise:method:{method}")), "{widgets}");
     }
     assert!(!widgets.contains("denoise:method:rawnind-bayer"), "only installed methods are offered");
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"denoise:method:lightcraft-bayer"}), t)["ok"], true);
+    let r = h.request("ui.clickWidget", json!({"id":"denoise:method:lightcraft-bayer"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.step();
     let settings = h.app.session.develop_of(ids[0]).unwrap();
     assert_eq!(settings.enhance.denoise_model.as_ref().unwrap().id, "lightcraft-bayer");

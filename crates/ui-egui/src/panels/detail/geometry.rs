@@ -222,7 +222,9 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
-    if !crate::panels::wheel_hovered(ui.ctx(), resp) {
+    // The Space hand sits above the loupe and owns hover while it is active.
+    let over_hand = app.space_hand.is_some() && ui.ctx().read_response(egui::Id::unique("loupe-hand")).is_some_and(|hand| hand.hovered());
+    if !over_hand && !crate::panels::wheel_hovered(ui.ctx(), resp) {
         return false;
     }
     let space = space_navigation_allowed(app, ui.ctx()) && ui.input(|i| i.key_down(egui::Key::Space));
