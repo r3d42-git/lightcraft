@@ -12,6 +12,9 @@
 //! a view shows first (a raw's embedded JPEG, a cached thumbnail) never wait for a worker while
 //! every other one is busy with a render that takes seconds.
 //!
+//! A host that sleeps between frames installs a wake with [`JobPool::set_wake`]: a worker calls it
+//! after each finished job's result can be received, so the host looks at the pool only then.
+//!
 //! No worker outlives its pool by more than a deadline (issue #620: a render still inside the GPU
 //! driver while the process exits crashes there): [`JobPool::shutdown`] and dropping the pool
 //! discard the queued jobs and wait, bounded, for the running ones.
@@ -22,6 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Called on a worker thread when a job's result can be received (see [`JobPool::set_wake`]).
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub type Job<R> = Box<dyn FnOnce() -> R + Send>;
 
@@ -67,6 +73,8 @@ struct Shared<S, R> {
     live: Mutex<Vec<std::thread::ThreadId>>,
     #[cfg(not(target_arch = "wasm32"))]
     ended: Condvar,
+    #[cfg(not(target_arch = "wasm32"))]
+    wake: Mutex<Option<Wake>>,
 }
 
 /// How long dropping a pool waits for the jobs still running (see [`JobPool::shutdown`]).
@@ -129,6 +137,8 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 live: Mutex::new(Vec::new()),
                 #[cfg(not(target_arch = "wasm32"))]
                 ended: Condvar::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                wake: Mutex::new(None),
             }),
             tx,
             rx,
@@ -180,6 +190,14 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                         if tx.send(done).is_err() {
                             break;
                         }
+                        // free the slot now, so a job queued for it doesn't wait for the host's wake
+                        drop(_free);
+                        // after the send, so the result is there when the host wakes; the lock is
+                        // released before the call
+                        let wake = shared.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
                     }
                 });
                 match spawned {
@@ -198,6 +216,18 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
     pub fn cap_background(&self, priority: u32, max: usize) {
         *self.shared.background_cap.lock().unwrap_or_else(|e| e.into_inner()) = (priority, max.max(1));
         self.shared.cv.notify_all();
+    }
+
+    /// Call `wake` on a worker thread after each finished job's result can be received (the next
+    /// [`Self::try_recv`] returns it). It must be cheap and must not block. It replaces an earlier
+    /// one, also for jobs already running; [`Self::run_inline`] never calls it. Does nothing on wasm.
+    pub fn set_wake(&self, wake: Wake) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *self.shared.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = wake;
     }
 
     /// Stop the pool: queued jobs are dropped, no new one starts, and the call waits up to
@@ -230,10 +260,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         }
     }
 
-    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot.
-    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
+    /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot. Returns
+    /// whether it replaced one: a job for the slot that is not replaced has started (or ended).
+    pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) -> bool {
         if self.stopped {
-            return; // nothing runs it any more
+            return false; // nothing runs it any more
         }
         self.start();
         self.seq += 1;
@@ -255,7 +286,9 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         if ready {
             cv.notify_all();
         }
+        let did = replaced.is_some();
         drop(replaced);
+        did
     }
 
     /// Change queued jobs' priorities: `f(slot, priority)` returns the new priority, or `None` to

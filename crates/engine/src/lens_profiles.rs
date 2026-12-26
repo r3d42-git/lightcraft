@@ -188,6 +188,12 @@ fn spec_of(lens: &str) -> Option<[f64; 4]> {
 /// specification, also the camera's built-in lens [`lookup`] takes ([`LensDb::find_built_in_lens`]), a profile named
 /// by focal length included. `None` without a database or a match.
 pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
+    display_name(profile_for(db, camera, "", lens)?)
+}
+
+/// The candidate for a catalog lookup, by the lens maker too (empty: any). Only probing the file can confirm the fit
+/// for a particular shot.
+pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, lens: &str) -> Option<&'a lightcraft_lensdb::Profile> {
     let cam = camera_named(db, camera);
     let lens = lens.trim();
     let p = match (lens, spec_of(lens)) {
@@ -196,11 +202,13 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
         // built-in lens), not another maker's lens of that specification on another mount, which scores high by name
         (_, Some(spec)) if cam.is_some_and(|c| c.mount.starts_with(char::is_lowercase)) => {
             let name = lightcraft_lensdb::spec_name(spec);
-            db.find_lens_named(None, &name, cam).or_else(|| db.find_built_in_lens(&name, cam?)).or_else(|| db.find_lens(None, lens, cam))?
+            db.find_lens_named(Some(lens_make), &name, cam)
+                .or_else(|| db.find_built_in_lens(&name, cam?))
+                .or_else(|| db.find_lens(Some(lens_make), lens, cam))?
         }
-        (_, spec) => db.find_lens(None, lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
+        (_, spec) => db.find_lens(Some(lens_make), lens, cam).or_else(|| db.find_built_in_lens(&lightcraft_lensdb::spec_name(spec?), cam?))?,
     };
-    display_name(p)
+    Some(p)
 }
 
 /// External profiles live outside the binary. An explicit environment path takes precedence.
@@ -208,11 +216,10 @@ pub fn database_dir() -> Option<PathBuf> {
     dir()
 }
 
-/// Bump when [`lookup`] (or the readers that feed it) would find a profile for a file it found none for before, so
-/// photos remembered as "nothing found" ([`stamp`]) are read again once. A different database does that by itself.
-const LOOKUP_RULES: u32 = 2;
+/// Bump when a file could gain a missing profile or part of one. A different database also retries those files.
+const LOOKUP_RULES: u32 = 4;
 
-/// What a photo whose file a lookup read against `db` and found no profile for is stamped with
+/// Stamp for a file read against `db` that gave no profile or only a partial one
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
 /// [`LOOKUP_RULES`].
 pub fn stamp(db: &LensDb) -> String {
@@ -542,13 +549,14 @@ fn names_a_zoom(model: &str) -> bool {
     /// The number `s` ends with (spaces after it aside) and what comes before it.
     fn number_before(s: &str) -> Option<(f64, &str)> {
         let s = s.trim_end();
-        let start = s.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+        // (just past the last character that is no part of the number, which may be more than one byte long)
+        let start = s.char_indices().rev().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
         s[start..].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[..start]))
     }
     let lower = model.to_ascii_lowercase();
     lower.match_indices("mm").any(|(at, _)| {
         number_before(&lower[..at])
-            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix('-').and_then(number_before).is_some_and(|(short, _)| short < long))
+            .is_some_and(|(long, rest)| rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).is_some_and(|(short, _)| short < long))
     })
 }
 
@@ -624,6 +632,16 @@ mod tests {
         </calibration>
       </lens></lensdatabase>"#;
 
+    /// A lens named with a dash that is more than one byte ("24–70mm") is read as a zoom, not a panic on a
+    /// character boundary, and so is a number right after any other multi-byte character.
+    #[test]
+    fn a_lens_name_with_a_multibyte_character_before_its_number_is_read_without_panicking() {
+        assert!(names_a_zoom("Testcam EF 24–70mm f/2.8"), "an en dash is a range");
+        assert!(names_a_zoom("Testcam 18-55mm"));
+        assert!(!names_a_zoom("Testcam ×50mm"), "one focal length behind a multiplication sign");
+        assert!(!names_a_zoom("Testcam Ω50mm f/1.4"));
+    }
+
     #[test]
     fn public_cache_key_hashes_the_configured_database() {
         const CHILD: &str = "LIGHTCRAFT_TEST_LENS_CACHE_KEY_CHILD";
@@ -636,7 +654,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env(ENV, &dir)
                 .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
-                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .env("LIGHTCRAFT_R3D_CONFIG_DIR", &dir)
                 .output()
                 .unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
@@ -661,6 +679,29 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         reload();
         assert_eq!(cache_key(), 0, "removing the database restores the no-database identity");
+    }
+
+    #[test]
+    fn lookup_retries_preserve_the_installed_database_cache_identity() {
+        let db = LensDb::parse(
+            r#"<lensdatabase><camera><maker>Test</maker><model>Body</model><mount>T</mount>
+            <cropfactor>1</cropfactor></camera></lensdatabase>"#,
+        )
+        .unwrap();
+        // The 0.23 R3D on-disk preview key, for one body without mount aliases or lenses.
+        let old = lightcraft_preview::Hasher128::new()
+            .str("lens-db-r3d-mounts-v1")
+            .u64(0)
+            .u64(1)
+            .str("Test")
+            .str("Body")
+            .str("T")
+            .u64(1.0_f64.to_bits())
+            .u64(0)
+            .finish()
+            .0 as u64;
+        assert_eq!(cache_key_for(Some(&db)), old);
+        assert_ne!(stamp(&db), format!("2:{old:016x}"), "old misses need another lookup");
     }
 
     #[test]

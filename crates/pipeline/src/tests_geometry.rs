@@ -161,7 +161,7 @@ fn profile_corrections_use_embedded_lens_only_when_enabled() {
     let src = synth(w, h, |p| p, |p| [grid_value(p, 30.0); 3]);
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.08, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let info = SourceInfo { lens: Some(lens), ..SourceInfo::default() };
@@ -760,7 +760,7 @@ fn multi_window_sampling_keeps_the_requested_downscale() {
 #[test]
 fn reference_unshaded_only_omits_matching_automatic_database_vignette() {
     use lightcraft_develop::LensSource;
-    let vignette = EmbeddedVignette { k: [0.4, 0.05, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.7 };
+    let vignette = EmbeddedVignette { k: [0.4, 0.05, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.7 };
     let mut lens = EmbeddedLens { source: LensSource::Database, vignette: Some(vignette), ..Default::default() };
     let mut planes = [[0.0; 6]; 3];
     for plane in &mut planes {
@@ -803,7 +803,12 @@ fn reference_unshaded_only_omits_matching_automatic_database_vignette() {
         assert_eq!(crate::frame_for(&src, &info, &settings, true).warp.unwrap().lens_vig, 1.0);
     }
     info.lens.as_mut().unwrap().source = LensSource::Database;
-    info.lens.as_mut().unwrap().vignette.as_mut().unwrap().k[0] += 0.001;
+    let mut different = vignette.k.coefficients();
+    different[0] += 0.001;
+    info.lens.as_mut().unwrap().vignette.as_mut().unwrap().k = different.into();
+    assert_eq!(crate::frame_for(&src, &info, &settings, true).warp.unwrap().lens_vig, 1.0);
+    // The same numbers describe a different correction in an attenuation profile.
+    info.lens.as_mut().unwrap().vignette.as_mut().unwrap().k = lightcraft_develop::VignettePolynomial::Attenuation { attenuation: [0.4, 0.05, 0.0] };
     assert_eq!(crate::frame_for(&src, &info, &settings, true).warp.unwrap().lens_vig, 1.0);
     info.lens = Some(lens);
     info.raw = false;
@@ -825,7 +830,7 @@ fn reference_unshaded_survives_smart_tone_serialization_and_old_tones_default_ab
     legacy.as_object_mut().unwrap().remove("generic_luminance");
     legacy.as_object_mut().unwrap().remove("chroma");
     assert!(serde_json::from_value::<CameraTone>(legacy).unwrap().reference_unshaded().is_none());
-    let vignette = EmbeddedVignette { k: [0.2, 0.01, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [0.2, 0.01, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 };
     let marked = old.with_reference_unshaded(vignette);
     let read: CameraTone = serde_json::from_slice(&serde_json::to_vec(&marked).unwrap()).unwrap();
     assert_eq!(read, marked);

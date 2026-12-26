@@ -1,6 +1,5 @@
 //! Bounded, subscription-only Codex app-server image editing. No credentials are read here.
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
@@ -353,7 +352,7 @@ pub(super) fn edit(executable: &Path, images: &[PathBuf], prompt: &str, cancel: 
         if data.is_empty() || data.len() > MAX_IMAGE {
             return Err("Cloud input image size limit exceeded.".into());
         }
-        expected_inputs.push((path.clone(), format!("{:x}", Sha256::digest(&data))));
+        expected_inputs.push((path.clone(), lightcraft_denoise_core::hash::sha256_hex(&data)));
         input.push(json!({"type":"localImage","path":path}));
     }
     // Keep the default Codex image-tool instructions, and make the local edit

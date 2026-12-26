@@ -67,6 +67,8 @@ fn add_photo(s: &mut Session, id: PhotoId, import_look: bool, removed: bool) -> 
     }
     let mut edited = expected.clone();
     edited.light.exposure = 1.5;
+    edited.infrared = true;
+    edited.channel_mixer.red.blue = 75.0;
     edited.process = ProcessVersion(0);
     edited.mark_auto_tone();
     edited.crop.geometry.rect = lightcraft_geom::Rect::new(0.1, 0.15, 0.8, 0.7);
@@ -79,7 +81,7 @@ fn add_photo(s: &mut Session, id: PhotoId, import_look: bool, removed: bool) -> 
     edited.enhance.raw_details = true;
     edited.enhance.super_resolution = true;
     edited.enhance.denoise = 40.0;
-    edited.disabled_sections = vec!["light".into(), "geometry".into(), "lensBlur".into()];
+    edited.disabled_sections = vec!["light".into(), "channelMixer".into(), "geometry".into(), "lensBlur".into()];
     edited.spots = if removed {
         [SpotMode::Heal, SpotMode::Clone, SpotMode::Fill, SpotMode::Remove]
             .into_iter()

@@ -25,7 +25,7 @@ pub(crate) fn blocks_input(_app: &LightcraftApp) -> bool {
 }
 
 pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
-    crate::links::open(app, RELEASES)
+    crate::links::open(app, RELEASES).inspect_err(|reason| app.toast_error_now(format!("{RELEASES} — {reason}")))
 }
 
 pub(crate) fn tick(app: &mut LightcraftApp, _ctx: &egui::Context) {

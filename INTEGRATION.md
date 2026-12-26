@@ -1,3 +1,20 @@
+## v0.24.0 R3D integration (2026-12-26)
+
+The base is the published LightCraft tag `v0.24.0` (`3fce8cc39`).
+The release supplies the camera fixes from #4975 and #5019, watermark
+scrolling (#5754), asynchronous denoiser file inspection and the RAWmakase
+offer (#6324). Existing RawNIND installations keep their file identity.
+The fork still adds Okeinla, private camera profiles, adaptive Auto,
+original-file protections and saved local and cloud retouches.
+
+R3D writes format 31 to protect its extended edits from the stock format 30
+reader. It reads earlier R3D journals, including SetDenoiseState and
+r3dRetouch. While an upgrade is pending, the new r3dSettings journal tag
+protects mixed edits from both old R3D and stock readers. Before upgrading,
+keep the matching previous app, catalog, journal and preferences together.
+Restoring 0.23 requires the earlier library and loses subsequent edits
+unless those are saved separately.
+
 ## v0.23.0 R3D integration (2026-12-15)
 
 The release base is `storytold/lightcraft` tag `v0.23.0` (`4ddea79fa`).

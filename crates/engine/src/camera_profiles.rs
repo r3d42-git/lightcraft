@@ -521,7 +521,7 @@ mod tests {
                 .args(["--exact", "camera_profiles::tests::public_cache_key_includes_the_configured_lens_database", "--nocapture"])
                 .env(CHILD, "1")
                 .env(crate::lens_profiles::ENV, &dir)
-                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .env("LIGHTCRAFT_R3D_CONFIG_DIR", &dir)
                 .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
                 .output()
                 .unwrap();

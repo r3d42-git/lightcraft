@@ -557,6 +557,24 @@ mod tests {
         assert!(matches!(source_with_edits(&src, &s), Cow::Borrowed(_)));
     }
     #[test]
+    fn highlights_measure_the_retouch_and_invalidate_the_unedited_range() {
+        let src = Rgb32f::filled(96, 64, [0.02; 3]);
+        let info = SourceInfo::default();
+        let request = RenderRequest::fit(96, 64);
+        let mut edited = settings();
+        edited.process = lightcraft_develop::Process::V18.version();
+        edited.light.highlights = -50.0;
+        let mut plain = edited.clone();
+        plain.ai_edits.clear();
+        let range = |src: &Rgb32f, s: &DevelopSettings| crate::plan(src, &info, s, &request).hs_range.expect("highlight range");
+        let before = range(&src, &plain);
+        let after = range(&src, &edited);
+        assert!(after.hi > before.hi);
+        assert_eq!(after, range(&source_with_edits(&src, &edited), &plain));
+        assert_eq!(before, range(&src, &plain));
+    }
+
+    #[test]
     fn previews_exports_windows_crop_rotation_and_cache_use_the_same_edited_source() {
         let src = Arc::new(Rgb32f::from_fn(32, 24, |x, y| [0.01 * x as f32, 0.01 * y as f32, 0.1]));
         let info = SourceInfo::default();

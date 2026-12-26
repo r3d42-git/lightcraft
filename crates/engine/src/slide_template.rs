@@ -513,7 +513,7 @@ impl Session {
 
     fn templates_dir(&self) -> Result<PathBuf, String> {
         self.slide_templates_dir.clone().ok_or_else(|| {
-            "user templates need a settings folder, and this LightCraft has none (the web build, or LIGHTCRAFT_CONFIG_DIR is set empty)".into()
+            "user templates need a settings folder, and this LightCraft has none (the web build, or LIGHTCRAFT_R3D_CONFIG_DIR is set empty)".into()
         })
     }
 
@@ -617,7 +617,8 @@ impl Session {
                 return Err(format!("too many templates named \"{base}\""));
             }
             let suffix = format!(" ({n})");
-            let keep: String = base.chars().take(NAME_MAX.saturating_sub(suffix.chars().count())).collect();
+            // the suffix has to land inside the file stem, or every candidate has the base's stem
+            let keep: String = base.chars().take(NAME_MAX.min(STEM_MAX).saturating_sub(suffix.chars().count())).collect();
             name = format!("{}{suffix}", keep.trim_end());
         }
         let stem = file_stem(&name).ok_or_else(|| format!("\"{name}\" has no letters or digits to make a file name from"))?;

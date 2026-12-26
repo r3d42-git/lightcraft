@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use craft_nightly::AppProfileSpec;
 use lightcraft_engine::config::PORTABLE_MARKERS;
+use lightcraft_engine::library::DEFAULT_NAME;
 
 const MARKERS: [&str; 4] = [PORTABLE_MARKERS[0], PORTABLE_MARKERS[1], "portable.txt", "LightCraft.portable"];
 
@@ -15,10 +16,12 @@ pub const PROFILE_FOLDERS: [&str; 9] =
 
 /// Builds the `craft-nightly` isolation specification for LightCraft using the current process environment.
 pub fn app_profile_spec() -> AppProfileSpec {
-    app_profile_spec_with(|key| std::env::var_os(key))
+    app_profile_spec_with(|key| std::env::var_os(key), lightcraft_engine::library::pictures_folder())
 }
 
-pub(crate) fn app_profile_spec_with(env: impl Fn(&str) -> Option<OsString>) -> AppProfileSpec {
+/// The specification for the environment `env`, whose Pictures folder (as the desktop names it,
+/// `lightcraft_engine::library::pictures_folder`) is `pictures`.
+pub(crate) fn app_profile_spec_with(env: impl Fn(&str) -> Option<OsString>, pictures: Option<PathBuf>) -> AppProfileSpec {
     AppProfileSpec {
         app_id: APP_ID,
         display_name: "LightCraft",
@@ -29,7 +32,7 @@ pub(crate) fn app_profile_spec_with(env: impl Fn(&str) -> Option<OsString>) -> A
         forbidden_env_vars: &["LIGHTCRAFT_CONFIG_DIR", "LIGHTCRAFT_LIBRARY", "LIGHTCRAFT_R3D_CONFIG_DIR", "LIGHTCRAFT_R3D_LIBRARY"],
         portable_markers: &MARKERS,
         folder_only_entries: &PROFILE_FOLDERS,
-        extra_forbidden_roots: extra_forbidden_roots_with(&env),
+        extra_forbidden_roots: extra_forbidden_roots_with(&env, pictures),
     }
 }
 
@@ -42,7 +45,7 @@ fn non_empty_abs(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<P
     path.is_absolute().then_some(path)
 }
 
-fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>, pictures: Option<PathBuf>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
 
     #[cfg(target_os = "windows")]
@@ -57,9 +60,10 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>) -> Vec<Pa
                 roots.push(base.join("ArtCraft").join("LightCraft"));
             }
         }
-        if let Some(home) = non_empty_abs(env, "USERPROFILE") {
+        // (from HOME when USERPROFILE isn't set, as Stable finds it: `library::default_dir`)
+        if let Some(home) = non_empty_abs(env, "USERPROFILE").or_else(|| non_empty_abs(env, "HOME")) {
             roots.push(home.join("Pictures").join("LightCraft Library"));
-            roots.push(home.join("Pictures").join(lightcraft_engine::library::DEFAULT_NAME));
+            roots.push(home.join("Pictures").join(DEFAULT_NAME));
         }
     }
 
@@ -71,7 +75,7 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>) -> Vec<Pa
             roots.push(home.join(".var/app/ai.storyteller.lightcraft"));
             // Stable's default library (`lightcraft_engine::library::default_dir`).
             roots.push(home.join("Pictures").join("LightCraft Library"));
-            roots.push(home.join("Pictures").join(lightcraft_engine::library::DEFAULT_NAME));
+            roots.push(home.join("Pictures").join(DEFAULT_NAME));
         }
     }
 
@@ -83,14 +87,26 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>) -> Vec<Pa
             roots.push(library.join("Saved Application State/ai.storyteller.lightcraft.savedState"));
             roots.push(home.join("Applications/LightCraft.app"));
             roots.push(home.join("Pictures").join("LightCraft Library"));
-            roots.push(home.join("Pictures").join(lightcraft_engine::library::DEFAULT_NAME));
+            roots.push(home.join("Pictures").join(DEFAULT_NAME));
         }
         roots.push(PathBuf::from("/Applications/LightCraft.app"));
         roots.push(PathBuf::from("/Applications/LightCraft R3D.app"));
     }
 
+    // Stable's default library in the desktop's Pictures folder too, when that is another folder
+    // (translated or moved, issue #6044): the one in ~/Pictures above stays Stable's while it is there
+    #[cfg(any(unix, target_os = "windows"))]
+    if let Some(pictures) = pictures.filter(|p| p.is_absolute()) {
+        for name in ["LightCraft Library", DEFAULT_NAME] {
+            let library = pictures.join(name);
+            if !roots.contains(&library) {
+                roots.push(library);
+            }
+        }
+    }
+
     #[cfg(not(any(unix, target_os = "windows")))]
-    let _ = env;
+    let _ = (env, pictures);
 
     roots
 }
@@ -138,7 +154,8 @@ mod tests {
         env.insert("LOCALAPPDATA".into(), fake_home.join("AppData").join("Local").into_os_string());
         env.insert("ProgramFiles".into(), PathBuf::from(r"C:\Program Files").into_os_string());
 
-        let spec = app_profile_spec_with(|key| env.get(key).cloned());
+        let translated = fake_home.join("Afbeeldingen");
+        let spec = app_profile_spec_with(|key| env.get(key).cloned(), Some(translated.clone()));
         assert_eq!(spec.app_id, "lightcraft");
         assert_eq!(spec.display_name, "LightCraft");
         assert_eq!(spec.stable_dir_names, &["LightCraft", "lightcraft", "LightCraft R3D", "lightcraft-r3d"]);
@@ -151,6 +168,11 @@ mod tests {
         assert!(
             spec.extra_forbidden_roots.contains(&fake_home.join("Pictures").join("LightCraft Library")),
             "stable default library must be fenced: {:?}",
+            spec.extra_forbidden_roots
+        );
+        assert!(
+            spec.extra_forbidden_roots.contains(&translated.join("LightCraft Library")),
+            "stable default library in a translated Pictures folder must be fenced: {:?}",
             spec.extra_forbidden_roots
         );
 

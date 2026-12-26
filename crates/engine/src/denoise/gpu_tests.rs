@@ -342,6 +342,7 @@ fn builtin_photo_jobs_do_not_share_the_noise_fit() {
         warm_model: Default::default(),
         parallel: 1,
         run_on: RunOn::Cpu,
+        hot_pixels: None,
     };
     let first = loaded(&spec).unwrap();
     // A cached model slot must not make another photo reuse its one-time noise measurement.

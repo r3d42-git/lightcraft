@@ -40,7 +40,7 @@ fn app() -> (Headless, Asked, Arc<AtomicBool>) {
             g();
             Vec::new()
         })),
-        pick_denoise_model: Some(Box::new(move || {
+        pick_denoise_model: Some(Box::new(move |_| {
             d();
             Vec::new()
         })),
@@ -279,6 +279,7 @@ fn the_model_file_dialog_does_not_block_and_its_answer_is_checked() {
     press(&mut h, &asked, &blocked, Field::DenoiseModel, PickKind::File);
     assert!(h.app.caches.denoise.rejected.is_none());
     answer(&mut h, &asked, 0, "/no/such/model.onnx");
+    assert!(h.settle(T), "the background model check finished");
     assert!(h.app.caches.denoise.rejected.is_some(), "the chosen file was inspected (and refused: it does not exist)");
 }
 

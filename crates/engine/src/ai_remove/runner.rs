@@ -247,7 +247,6 @@ fn execute_chain_result_with_progress<T>(
     progress: &dyn Fn(super::Phase),
     finish: impl FnOnce(PreparedInput, RetouchOutput, Vec<lightcraft_develop::ai_edit::AiEditStage>) -> Result<T, String>,
 ) -> Result<T, String> {
-    use sha2::{Digest, Sha256};
     let budget = || if std::time::Instant::now() >= deadline { Err("Two-stage AI Remove timed out.".to_string()) } else { Ok(()) };
     if !prepared.request.effects {
         return Err("Two-stage reconstruction requires object effects.".into());
@@ -266,8 +265,8 @@ fn execute_chain_result_with_progress<T>(
     if !reconstruction.mask.contains(&255) {
         return Err("No unprotected pixels to reconstruct.".into());
     }
-    stages[0].mask_sha256 = format!("{:x}", Sha256::digest(&coverage));
-    stages[1].mask_sha256 = format!("{:x}", Sha256::digest(&reconstruction.mask));
+    stages[0].mask_sha256 = lightcraft_denoise_core::hash::sha256_hex(&coverage);
+    stages[1].mask_sha256 = lightcraft_denoise_core::hash::sha256_hex(&reconstruction.mask);
     budget()?;
     progress(super::Phase::Reconstruction);
     let mut output = invoke_checked(&reconstruction, second, cancel).map_err(|e| format!("Reconstruction stage 2/2: {e}"))?;

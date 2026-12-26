@@ -91,6 +91,33 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
+/// What Import Profiles… opens: LUTs, camera profiles and look profiles (`.xmp`), alone or in a folder or zip; no
+/// presets (an `.xmp` that turns out to be one is reported, not imported).
+pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip", "xmp"];
+
+/// Does `path` name something only profiles come from: a `.cube`, `.dcp` or `.zip` file, or a folder? (An `.xmp` may
+/// be a preset or a profile: see [`is_xmp_path`].)
+pub fn is_profile_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    ["cube", "dcp", "zip"].iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+}
+
+/// Does `path` name an `.xmp` file, which may hold a preset or a look profile?
+pub fn is_xmp_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".xmp")
+}
+
+/// Does `path` name a file Import Presets… takes (by its extension)?
+pub fn is_preset_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PRESET_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+/// Can this host ask for the files Import Profiles… takes? (The web build has no file dialog.)
+pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
+    app.services.picker.is_some() || app.services.pick_preset_files.is_some()
+}
+
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
@@ -121,7 +148,7 @@ enum Started {
     /// It is up (or was already); the answer is applied when it closes.
     Later,
     /// The host cannot show one elsewhere (or failed to start it).
-    No,
+    No(Option<String>),
 }
 
 /// Show `request` through the host's [`Picker`] and note what to do with its answer. A dialog
@@ -130,7 +157,7 @@ fn start(app: &mut LightcraftApp, command: &str, request: PickRequest, then: The
     if app.pending_picks.iter().any(|p| p.command == command) {
         return Started::Later;
     }
-    let Some(show) = app.services.picker.as_mut() else { return Started::No };
+    let Some(show) = app.services.picker.as_mut() else { return Started::No(None) };
     match show(request) {
         Ok(rx) => {
             app.pending_picks.push(Pending { command: command.to_string(), then, rx, library: app.session.library_generation() });
@@ -138,7 +165,7 @@ fn start(app: &mut LightcraftApp, command: &str, request: PickRequest, then: The
         }
         Err(e) => {
             log::warn!("{command}: no background file dialog ({e}); asking on the UI thread");
-            Started::No
+            Started::No(Some(e))
         }
     }
 }
@@ -151,12 +178,15 @@ pub enum Picked {
     Later,
     /// This host has no such dialog.
     Unavailable,
+    /// This host has a background dialog, but it couldn't start (and there is no other to ask): why.
+    Failed(String),
 }
 
 /// Ask for a path for `command`, which was run with `params` but without `key`. With a [`Picker`]
 /// the dialog runs off the UI thread and the command comes back through [`poll`] with `key` filled
-/// in; a dialog already up for the command is not opened twice. Without one, `now` asks the
-/// synchronous service.
+/// in; a dialog already up for the command is not opened twice. Without one (or when it couldn't
+/// start), `now` asks the synchronous service: `None` only when the host has none, an empty list
+/// when it opened and was cancelled, so a cancel stays a cancel after a background start error.
 pub fn ask(
     app: &mut LightcraftApp,
     command: &str,
@@ -166,12 +196,14 @@ pub fn ask(
     now: impl FnOnce(&mut Services) -> Option<Vec<String>>,
 ) -> Picked {
     let kind = request.kind;
-    if let Started::Later = start(app, command, request, Then::Run { params: params.clone(), key, kind }) {
-        return Picked::Later;
-    }
-    match now(&mut app.services) {
-        Some(paths) => Picked::Now(paths),
-        None => Picked::Unavailable,
+    let failed = match start(app, command, request, Then::Run { params: params.clone(), key, kind }) {
+        Started::Later => return Picked::Later,
+        Started::No(error) => error,
+    };
+    match (now(&mut app.services), failed) {
+        (Some(paths), _) => Picked::Now(paths),
+        (None, Some(e)) => Picked::Failed(e),
+        (None, None) => Picked::Unavailable,
     }
 }
 
@@ -223,7 +255,11 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     continue;
                 }
                 let params = with_answer(&params, key, kind, &paths);
-                match app.run(&p.command, params) {
+                let result = match crate::library_open::later(app, &p.command, &params) {
+                    Some(result) => result,
+                    None => app.run(&p.command, params),
+                };
+                match result {
                     Ok(r) => {
                         if p.command == "photo.moveToFolder" {
                             crate::panels::left::keep_selection_visible(app);
@@ -251,7 +287,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// for itself). The same words whether the dialog answered at once or later.
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
-        "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "folder.move" => crate::panels::left::folder_moved_message(result),
         "photo.moveToFolder" => {
             Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
         }
@@ -375,6 +411,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The preset dialogs are titled after the menu item that opened them: a group's Export
+    /// Group… names the group, File ▸ Import Profiles & Presets… says profiles too, a panel's
+    /// Import Presets… doesn't.
+    #[test]
+    fn the_preset_dialogs_are_titled_after_their_menu_item() {
+        let (mut h, asked) = app_with_picker();
+        let mut title = |command: &str, p: Value| {
+            h.app.pending_picks.clear();
+            h.app.run(command, p).unwrap();
+            asked.lock().unwrap().last().and_then(|(r, _)| r.title.clone()).unwrap_or_default()
+        };
+        assert_eq!(title("file.exportPresets", json!({})), "Export Presets");
+        assert_eq!(title("file.exportPresets", json!({"group": "Portraits"})), "Export Group “Portraits”");
+        assert_eq!(title("file.importPresets", json!({})), "Import Profiles & Presets");
+        assert_eq!(title("file.importPresets", json!({"from": "panel"})), "Import Presets");
+    }
+
     /// Photo ids are numbered per library: a Move to Folder… whose dialog is answered after another library was
     /// opened would name other photos there. It moves nothing and says why.
     #[test]
@@ -430,5 +483,29 @@ mod tests {
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review of #3656: the background dialog fails to start, the synchronous one opens and is
+    /// cancelled. That is a cancel, not the start error; the start error is only for a host with no
+    /// synchronous dialog to fall back to.
+    #[test]
+    fn a_cancel_after_the_background_dialog_failed_to_start_is_a_cancel() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let first = app.session.visible_cloned()[0];
+        app.session.selection = lightcraft_engine::Selection::single(first);
+        app.services.picker = Some(Box::new(|_| Err("the portal is not running".to_string())));
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| Some(Vec::new()));
+        assert!(matches!(picked, Picked::Now(ref v) if v.is_empty()), "an opened and cancelled fallback is a cancel");
+        let picked = ask(&mut app, "file.addFolder", &json!({}), "folder", PickRequest::folder("Folder"), |_| None);
+        assert!(matches!(picked, Picked::Failed(ref e) if e == "the portal is not running"), "no fallback: the start error");
+        assert!(app.pending_picks.is_empty());
+        // through the commands, with the host's Lightroom, folder and tracklog dialogs cancelled
+        app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+        app.services.pick_folder = Some(Box::new(|| None));
+        app.services.pick_tracklog = Some(Box::new(Vec::new));
+        for command in ["file.importLightroom", "file.addFolder", "photo.tagFromTracklog"] {
+            assert_eq!(app.run(command, json!({})), Ok(Value::Null), "{command}: a cancel, not an error");
+        }
+        assert!(app.pending_picks.is_empty());
     }
 }

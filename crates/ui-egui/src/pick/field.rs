@@ -87,7 +87,7 @@ impl Field {
             Field::ExportWatermarkImage | Field::SlidePlateImage => {
                 PickRequest::file(tr("Choose…"), tr("Photos"), lightcraft_engine::import::EXTENSIONS)
             }
-            Field::DenoiseModel => PickRequest::file(tr("Install from file…"), tr("ONNX model"), &["onnx"]),
+            Field::DenoiseModel => PickRequest::file(tr("Install from file…"), tr("Denoise model"), &["onnx", "dtmodel"]),
             Field::PrintTemplateImport { .. } => PickRequest::files(
                 Some(tr("Import Print Templates").to_string()),
                 tr("Print Templates"),
@@ -112,7 +112,7 @@ impl Field {
     fn sync_dialog(&self, services: &mut Services) -> Option<Vec<String>> {
         match self {
             Field::ExportWatermarkImage | Field::SlidePlateImage => services.pick_files.as_mut().map(|f| f()),
-            Field::DenoiseModel => services.pick_denoise_model.as_mut().map(|f| f()),
+            Field::DenoiseModel => services.pick_denoise_model.as_mut().map(|f| f(true)),
             Field::PrintTemplateImport { .. } => services.pick_print_templates.as_mut().map(|f| f()),
             Field::PrintTemplateExport { file, .. } => services.save_print_template.as_mut().map(|f| f(file).into_iter().collect()),
             Field::PrintProfile | Field::MonitorProfile | Field::ProofProfile => services.pick_display_profile.as_mut().map(|f| f()),
@@ -161,7 +161,7 @@ pub fn choose_all(app: &mut LightcraftApp, field: Field) -> Vec<String> {
     let then = Then::Field { field: field.clone() };
     match super::start(app, field.id(), field.request(), then) {
         super::Started::Later => Vec::new(),
-        super::Started::No => {
+        super::Started::No(_) => {
             let mut paths = field.sync_dialog(&mut app.services).unwrap_or_default();
             // only the template imports take several files, as the dialogs of the other fields always chose one
             if !matches!(field, Field::PrintTemplateImport { .. } | Field::SlideshowTemplateImport) {
@@ -230,7 +230,7 @@ pub(super) fn apply(app: &mut LightcraftApp, ctx: &egui::Context, field: &Field,
             let result = app.run("library.smartPreviewsLocation", json!({"path": path, "existing": existing}));
             crate::dialogs::settings::smart_previews_changed(app, ctx, existing, result);
         }
-        Field::DenoiseModel => crate::panels::denoise::inspect_model(app, &path),
+        Field::DenoiseModel => crate::panels::denoise::check_model(app, path),
         Field::SlidePlateImage => {
             let _ = app.run("slideshow.overlays", json!({"identityPlate": {"image": path}}));
         }

@@ -2,9 +2,7 @@
 use crate::{EngineError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 fn err(e: impl ToString) -> EngineError {
@@ -448,17 +446,7 @@ fn native_trust() -> Result<NativeTrust> {
     Ok(trust)
 }
 fn sha256(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path).map_err(err)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let n = file.read(&mut buffer).map_err(err)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(buffer.get(..n).ok_or_else(|| err("Invalid hash read size."))?);
-    }
-    Ok(format!("{:x}", hash.finalize()))
+    lightcraft_denoise_core::hash::sha256_file(path).map_err(err)
 }
 fn execution(manifest: &Value) -> Result<ExecutionKind> {
     match manifest.get("execution") {
@@ -558,20 +546,8 @@ fn manifest_with_trust(dir: &Path, kind: &str, hashes: bool, trust: &NativeTrust
         if !p.is_file() || Some(std::fs::metadata(&p).map_err(err)?.len()) != f["bytes"].as_u64() {
             return Err(err("AI package file size mismatch."));
         }
-        if hashes {
-            let mut file = std::fs::File::open(p).map_err(err)?;
-            let mut h = Sha256::new();
-            let mut b = [0; 65536];
-            loop {
-                let n = file.read(&mut b).map_err(err)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(b.get(..n).ok_or_else(|| err("Invalid file read size."))?)
-            }
-            if Some(format!("{:x}", h.finalize()).as_str()) != f["sha256"].as_str() {
-                return Err(err("AI package checksum mismatch."));
-            }
+        if hashes && Some(sha256(&p)?.as_str()) != f["sha256"].as_str() {
+            return Err(err("AI package checksum mismatch."));
         }
     }
     if kind == "model" {
@@ -1401,7 +1377,7 @@ mod tests {
                 std::fs::create_dir(p.join("bin")).unwrap()
             }
             std::fs::write(p.join(name), b"data").unwrap();
-            let m = json!({"version":1,"kind":kind,"id":id,"backend":backend,"name":if kind=="model" {"Carve/LaMa-ONNX"}else{id},"model_version":"revision-1","source":"test","adapter_version":1,"architecture":format!("{}-{}",std::env::consts::ARCH,std::env::consts::OS),"runtime_compatibility":["runtime-1"],"files":[{"path":name,"bytes":4,"sha256":format!("{:x}",Sha256::digest(b"data"))}]});
+            let m = json!({"version":1,"kind":kind,"id":id,"backend":backend,"name":if kind=="model" {"Carve/LaMa-ONNX"}else{id},"model_version":"revision-1","source":"test","adapter_version":1,"architecture":format!("{}-{}",std::env::consts::ARCH,std::env::consts::OS),"runtime_compatibility":["runtime-1"],"files":[{"path":name,"bytes":4,"sha256":lightcraft_denoise_core::hash::sha256_hex(b"data")}]});
             std::fs::write(p.join("package.json"), serde_json::to_vec(&m).unwrap()).unwrap();
             p
         }
@@ -1425,10 +1401,10 @@ mod tests {
                 files.push(json!({"path":path,"bytes":4,"sha256":hash}));
             };
             for path in adapter.required_files {
-                add(path, format!("{:x}", Sha256::digest(b"data")));
+                add(path, lightcraft_denoise_core::hash::sha256_hex(b"data"));
             }
             for component in adapter.weight_components {
-                add(&format!("{component}model.safetensors"), format!("{:x}", Sha256::digest(b"data")));
+                add(&format!("{component}model.safetensors"), lightcraft_denoise_core::hash::sha256_hex(b"data"));
             }
             let pins = objectclear_pins().unwrap();
             if family == ModelFamily::ObjectClear {
